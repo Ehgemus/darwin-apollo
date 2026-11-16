@@ -30,7 +30,7 @@ holder or contributor that are necessarily infringed by:
     contributor, if, at the time the Contribution is added, such addition
     causes such combination to be necessarily infringed. The patent license
     shall not apply to any other combinations which include the
-    Contribution(s).
+    Contribution.
 
 Except as expressly stated above, no rights or licenses from any copyright
 holder or contributor is granted under this license, whether expressly, by
