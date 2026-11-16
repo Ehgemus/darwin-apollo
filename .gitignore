@@ -1,0 +1,12 @@
+/.cache/
+/out/
+/inputs/
+/logs/
+/.local/
+local.toml
+*.ipsw
+*.img
+*.dmg
+*.apfs
+*.raw
+*.log
