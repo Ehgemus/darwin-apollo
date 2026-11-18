@@ -1,20 +1,36 @@
-# Fork review
+# Apollo reference review
 
-Reviewed the `main` trees and selected build and bring-up records on 2026-11-16.
+Updated 2026-11-17. The target is iOS 27.0.1 (`24A446`), using Pistachio-Project/UniXNU-apollo's `ios27` branch at `9a3b8b7b53b0fa8d859e40ccd92297f3fadc5b76`.
 
-| Snapshot | What it contributes | What needs new work |
-| --- | --- | --- |
-| [Ehgemus/UniXNU-apollo @ `a7efc0c`](https://github.com/Ehgemus/UniXNU-apollo/blob/a7efc0c292d341772ee8d30072ce11b3fe2dafb4/README.md) | SM8250 board description, Apollo UEFI evidence, device firmware inventory, and iOS 16.5 driver references. See [DTS](https://github.com/Ehgemus/UniXNU-apollo/blob/a7efc0c292d341772ee8d30072ce11b3fe2dafb4/dts/apollo.dts), [feeds](https://github.com/Ehgemus/UniXNU-apollo/blob/a7efc0c292d341772ee8d30072ce11b3fe2dafb4/feeds.toml), and [porting record](https://github.com/Ehgemus/UniXNU-apollo/blob/a7efc0c292d341772ee8d30072ce11b3fe2dafb4/porting.toml). | The DTS was measured on an 8 GiB unit. The defconfig, patch series, lockfile, and profile select the iOS 16.5/XNU 8796 base. Validate the handset variant and requalify drivers and configuration against the selected kernel. |
-| [Ehgemus/darwin-lisa @ `fc11782`](https://github.com/Ehgemus/darwin-lisa/blob/fc11782c4da15a6d14efdac87b261d0138487adf/README.md) | A host build of plain-arm64 XNU 12377 against an iPadOS 26.5.2 profile, plus separate on-device iOS 26-series userspace bring-up and subsystem reports. See [host build](https://github.com/Ehgemus/darwin-lisa/blob/fc11782c4da15a6d14efdac87b261d0138487adf/docs/phase2-build.md) and [on-device milestones](https://github.com/Ehgemus/darwin-lisa/blob/fc11782c4da15a6d14efdac87b261d0138487adf/docs/phase3-ondevice.md). | Lisa targets SM7325. Its board, loader settings, memory layout, and peripheral drivers describe Lisa. Use the host build as a toolchain reference and validate CPU features and page-size assumptions against Apollo. |
+## Primary device baseline
 
-## Where the forks actually got to
+The branch supplies a UniXNU board configuration, an iOS 27 profile, an SM8250 feed pin, kernel patches, PAC rewriting tools adapted from darwin-lisa, Linux build helpers, and boot-log capture scripts. Its profile selects iPhone13,1 (iPhone 12 mini) userspace and an iPad17,3 kernelcache from the same 24A446 train. The source kernel is XNU 12377.121.6 with compatibility patches. See the [board](https://github.com/Pistachio-Project/UniXNU-apollo/blob/9a3b8b7b53b0fa8d859e40ccd92297f3fadc5b76/board.toml), [profile](https://github.com/Pistachio-Project/UniXNU-apollo/blob/9a3b8b7b53b0fa8d859e40ccd92297f3fadc5b76/os-profiles/ios-27.0.1-24A446/profile.toml), and [README](https://github.com/Pistachio-Project/UniXNU-apollo/blob/9a3b8b7b53b0fa8d859e40ccd92297f3fadc5b76/README.md).
 
-- **Apollo:** The README still describes an earlier build blocker. The [porting record](https://github.com/Ehgemus/UniXNU-apollo/blob/a7efc0c292d341772ee8d30072ce11b3fe2dafb4/porting.toml) reports a later host compile/link of XNU 8796, experimental prelink output, and a RAM-booted firmware image that reached the UniXNU menu. Those are distinct milestones. The README attributes the working iOS 16.5 home screen and peripherals to HakiOS.
-- **Lisa:** The [phase 2 notes](https://github.com/Ehgemus/darwin-lisa/blob/fc11782c4da15a6d14efdac87b261d0138487adf/docs/phase2-build.md) show a host build for the 23F84 iPadOS profile. The [phase 3 notes](https://github.com/Ehgemus/darwin-lisa/blob/fc11782c4da15a6d14efdac87b261d0138487adf/docs/phase3-ondevice.md) report a later on-device userspace milestone after a pivot to the HakiOS stack. Track the kernel build and userspace run as separate pieces of evidence. The [November 16 GPU report](https://github.com/Ehgemus/darwin-lisa/blob/fc11782c4da15a6d14efdac87b261d0138487adf/docs/handover-2026-11-16-gpu-unixnu.md) and [peripheral report](https://github.com/Ehgemus/darwin-lisa/blob/fc11782c4da15a6d14efdac87b261d0138487adf/docs/handover-2026-11-16-peripherals.md) describe additional host work awaiting device validation.
+The SM8250 Cortex-A77/A55 cores lack pointer authentication. The upstream approach builds an arm64e kernel collection and rewrites authenticated instructions for these CPUs. Its source documents remaining runtime work for shared-cache code ranges and instruction emulation. See the [porting record](https://github.com/Pistachio-Project/UniXNU-apollo/blob/9a3b8b7b53b0fa8d859e40ccd92297f3fadc5b76/porting.toml), especially `arm64e-nopac`.
 
-## First integration tasks
+## Reported progress and open work
 
-1. Recreate the Apollo device selection using [UniXNU](https://github.com/UniXNU/UniXNU) and [SM8250 common](https://github.com/Pistachio-Project/UniXNU-sm8250-common). Apollo's [feed](https://github.com/Ehgemus/UniXNU-apollo/blob/a7efc0c292d341772ee8d30072ce11b3fe2dafb4/feeds.toml) pins the common SoC layer to `13f1d8739a742ebe93e7847b8547ab99bcde5b34`. Check its compatibility with the chosen UniXNU revision before generating a new lockfile.
-2. Pick the exact iOS 26 build and product type. Use Lisa's [26.5.2 build notes](https://github.com/Ehgemus/darwin-lisa/blob/fc11782c4da15a6d14efdac87b261d0138487adf/docs/phase2-build.md) to identify the toolchain and XNU baseline. Record the actual kernel source tag, full revision, SDK, and inputs in the [OS profile notes](../os-profiles/ios-26/README.md).
-3. Review Apollo driver dependencies against the selected XNU APIs, starting with console, display, and input. The Apollo [porting record](https://github.com/Ehgemus/UniXNU-apollo/blob/a7efc0c292d341772ee8d30072ce11b3fe2dafb4/porting.toml) identifies a dependency on HakiOS shared core code. Evaluate each component and carry its applicable license and attribution before importing it.
-4. Use [uefi-apollo](https://github.com/Pistachio-Project/uefi-apollo) and the Apollo [firmware record](https://github.com/Ehgemus/UniXNU-apollo/blob/a7efc0c292d341772ee8d30072ce11b3fe2dafb4/porting.toml) to plan the first hardware run. Record firmware menu, kernel entry, and userspace results as separate checkpoints.
+| Area | Upstream report at the pinned revision |
+| --- | --- |
+| Host build | Kernel collection builds and is rewritten for CPUs without PAC |
+| Hardware boot | Reaches `machine_lockdown`, then stops and resets |
+| Prelink | Experimental candidate has 5 missing and 53 stubbed kext-to-kernel references |
+| Storage | SM8250 UFS support and userdata preparation remain open |
+| Userspace | Shared-cache mappings await pager integration, user-text pager and emulator await device execution |
+| Diagnostics | Kernel console recovered through Android ramoops after a RAM boot and reset |
+
+These are the upstream authors' recorded results. Our own host build and handset runs are pending. The detailed record contains older iOS 16.5 entries alongside newer findings. Cross-check its next-action fields against the current profile and source before using them. See the [full record](https://github.com/Pistachio-Project/UniXNU-apollo/blob/9a3b8b7b53b0fa8d859e40ccd92297f3fadc5b76/porting.toml).
+
+## Supporting references
+
+- [Ehgemus/UniXNU-apollo at a7efc0c](https://github.com/Ehgemus/UniXNU-apollo/tree/a7efc0c292d341772ee8d30072ce11b3fe2dafb4) supplies the earlier iOS 16.5 board and HakiOS migration reference.
+- [Ehgemus/darwin-lisa at fc11782](https://github.com/Ehgemus/darwin-lisa/tree/fc11782c4da15a6d14efdac87b261d0138487adf) remains useful for PAC rewriting and userspace research. Its SM7325 hardware differs from Apollo.
+- [UniXNU-sm8250-common](https://github.com/Pistachio-Project/UniXNU-sm8250-common) is pinned by the new device feed to `1f4c73454d989c113cb4c964b9091884299b8125`.
+- [uefi-apollo ios27](https://github.com/Pistachio-Project/uefi-apollo/tree/ios27) provides the matching firmware branch.
+
+## Next preparation work
+
+1. Resolve the exact UniXNU, UEFI, and toolchain revisions used with this device snapshot.
+2. Reproduce the upstream host build and record inputs, hashes, and prelink diagnostics.
+3. Verify the arriving handset's RAM variant and memory map against the selected device source.
+4. Reproduce the firmware menu and kernel-entry milestones, then investigate the recorded `machine_lockdown` stop.

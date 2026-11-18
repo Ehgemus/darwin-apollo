@@ -2,7 +2,7 @@
 
 ## Before delivery
 
-- [ ] Select the exact build and product type in the [OS profile notes](../os-profiles/ios-26/README.md).
+- [ ] Reproduce the pinned iOS 27.0.1 (24A446) baseline in the [OS profile notes](../os-profiles/ios-27/README.md).
 - [ ] Pin the UniXNU, SM8250 common, UEFI, XNU, and toolchain revisions. Record the build command and input hashes.
 - [ ] Resolve and compile the board description with the pinned `sm8250.dtsi`. Review any difference between the described RAM and the handset's actual memory map before testing a device image.
 - [ ] Build a standalone kernel and identify the first observable kernel-entry and console markers.
@@ -16,7 +16,7 @@
 
 ## Hardware status
 
-| Area | First acceptance test | Apollo iOS 26 |
+| Area | First acceptance test | Apollo iOS 27 |
 | --- | --- | --- |
 | Firmware and USB | Menu appears and a reboot returns to Android | Pending |
 | CPU, interrupts, memory | Early console, timer, and expected cores and RAM | Pending |
