@@ -1,0 +1,302 @@
+diff --git a/README.md b/README.md
+index dec513b..211bcc1 100644
+--- a/README.md
++++ b/README.md
+@@ -8,7 +8,7 @@ pointer authentication. This branch builds the arm64e kernel with Apple's 24A446
+ it for these CPUs ([package/pacstrip](package/pacstrip), from
+ [darwin-lisa](https://github.com/mateusseiboth/darwin-lisa)) and boots it on the phone from RAM.
+ 
+-Status: **the kernel boots as far as `machine_lockdown`; no root volume and no user space yet.** The porting
++Status: **the 6 GiB handset completes `machine_lockdown` with `use_contiguous_hint=0` and reaches BSD `setconf`; no root volume and no user space yet.** The porting
+ record ([porting.toml](porting.toml)) is the authoritative statement of what is measured, what is planned
+ and what is blocked; start with its areas `arm64e-nopac`, `packaging` and `diagnostics`. The iOS 16.5 port
+ from [HakiOS](https://github.com/oosexgang/hackios-xnu-kernel) is on `main`.
+diff --git a/board.toml b/board.toml
+index cf17e85..b10320f 100644
+--- a/board.toml
++++ b/board.toml
+@@ -82,7 +82,10 @@ timeout = 3
+ # HakiOS's driver arguments (apollo_touch=1 apollo_buttons=1 apollo_battery=1 apollo_cpufreq=1
+ # apollo_audio=5 apollo_mic=4 apollo_gpu=21 apollo_display=1 apollo_haptic=5 apollo_wifi=5 ...)
+ # join this list when patches/xnu/0001-0002 are applied.
+-kernel_args = ["-v", "debug=0x14e", "bootlog=0xb0000000", "bootlog-size=0x200000", "bootlog-reset=40", "bootlog-wdt=0x17c10000"]
++# xnu-12377.121.6: this fileset nests native __TEXT in collection __PRELINK_TEXT.
++# Finalizing PRELINKTEXT would clear live contiguous hints installed for __TEXT.
++# Disable the optional hints from boot; verified to complete machine_lockdown on this 6 GiB phone.
++kernel_args = ["use_contiguous_hint=0", "-v", "debug=0x14e", "bootlog=0xb0000000", "bootlog-size=0x200000", "bootlog-reset=40", "bootlog-wdt=0x17c10000"]
+ # bootlog (patches/xnu-12377/apollo-bootlog.patch): the console and kprintf go to Android's ramoops console zone and the
+ # kernel resets after bootlog-reset seconds; LineageOS then shows the text in /sys/fs/pstore/console-ramoops-0.
+ # The firmware reserves the zone (uefi-apollo MemoryMapLib, "Ramoops") and arms the APSS watchdog for 30 s when it
+diff --git a/patches/xnu-12377/apollo-lockdown-trace.patch b/patches/xnu-12377/apollo-lockdown-trace.patch
+new file mode 100644
+index 0000000..fbf6d2f
+--- /dev/null
++++ b/patches/xnu-12377/apollo-lockdown-trace.patch
+@@ -0,0 +1,205 @@
++diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
++index f2e883b..b6d2316 100644
++--- a/osfmk/arm64/arm_vm_init.c
+++++ b/osfmk/arm64/arm_vm_init.c
++@@ -26,6 +26,7 @@
++  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
++  */
++ 
+++#include <arm64/bootlog.h>
++ #include <mach_kdp.h>
++ #include <debug.h>
++ 
++@@ -916,6 +917,23 @@ arm_kva_to_pte(vm_offset_t va)
++ 
++ #endif
++ 
+++/* Temporary apollo lockdown diagnostics, checked on xnu-12377.121.6. */
+++static bool apollo_lockdown_tracing;
+++static void
+++apollo_lockdown_value(const char *name, uint64_t value)
+++{
+++	if (!apollo_lockdown_tracing) {
+++		return;
+++	}
+++	bootlog_stage(name);
+++	bootlog_putc('0');
+++	bootlog_putc('x');
+++	for (int shift = 60; shift >= 0; shift -= 4) {
+++		bootlog_putc("0123456789abcdef"[(value >> shift) & 15]);
+++	}
+++	bootlog_putc('\n');
+++}
+++
++ #define ARM64_GRANULE_ALLOW_BLOCK (1 << 0)
++ #define ARM64_GRANULE_ALLOW_HINT (1 << 1)
++ 
++@@ -1014,14 +1032,18 @@ arm_vm_page_granular_helper(vm_offset_t start, vm_offset_t _end, vm_offset_t va,
++ 			return;
++ 		}
++ 
+++		apollo_lockdown_value("helper: va", va);
++ 		tte2 = arm_kva_to_tte(va);
+++		apollo_lockdown_value("helper: tte2", (uintptr_t)tte2);
++ 
++ 		assert(_end >= va);
++ 		tmplate = *tte2;
+++		apollo_lockdown_value("helper: entry", tmplate);
++ 
++ 		if (ARM_TTE_TYPE_TABLE == (tmplate & ARM_TTE_TYPE_MASK)) {
++ 			/* pick up the existing page table. */
++ 			ppte = (pt_entry_t *)phystokv((tmplate & ARM_TTE_TABLE_MASK));
+++			apollo_lockdown_value("helper: ppte", (uintptr_t)ppte);
++ 		} else {
++ 			// TTE must be reincarnated with page level mappings.
++ 
++@@ -1106,6 +1128,7 @@ arm_vm_page_granular_helper(vm_offset_t start, vm_offset_t _end, vm_offset_t va,
++ 				 */
++ 				assert(!kva_active || (ppte[i] == ARM_PTE_EMPTY) || ((ppte[i] & ARM_PTE_HINT) == (ptmp & ARM_PTE_HINT)));
++ 
+++				if ((i & 63) == 0) { apollo_lockdown_value("helper: index", i); }
++ 				update_or_defer_tte(&ppte[i], ptmp, pa, (vm_map_address_t)ppte, granule, deferred_ttep_pair, deferred_tte_pair);
++ 			}
++ 
++@@ -1128,6 +1151,8 @@ arm_vm_page_granular_prot(vm_offset_t start, unsigned long size, pmap_paddr_t pa
++ {
++ 	tt_entry_t *deferred_ttep_pair[2] = {NULL};
++ 	tt_entry_t deferred_tte_pair[2] = {0};
+++	apollo_lockdown_value("prot: start", start);
+++	apollo_lockdown_value("prot: size", size);
++ 	vm_offset_t _end = start + size;
++ 	vm_offset_t align_start = (start + ARM_TT_L2_OFFMASK) & ~ARM_TT_L2_OFFMASK;
++ 
++@@ -1151,7 +1176,9 @@ arm_vm_page_granular_prot(vm_offset_t start, unsigned long size, pmap_paddr_t pa
++ 			tt_entry_t *tte2;
++ 			tt_entry_t tmplate;
++ 
+++			apollo_lockdown_value("block: va", align_start);
++ 			tte2 = arm_kva_to_tte(align_start);
+++			apollo_lockdown_value("block: old entry", *tte2);
++ 
++ 			if ((pa >= gPhysBase) && (pa < real_avail_end)) {
++ 				tmplate = (pa & ARM_TTE_BLOCK_L2_MASK) | ARM_TTE_TYPE_BLOCK
++@@ -1166,10 +1193,12 @@ arm_vm_page_granular_prot(vm_offset_t start, unsigned long size, pmap_paddr_t pa
++ 					tmplate = tmplate | ARM_TTE_BLOCK_PNX;
++ 				}
++ 
+++				apollo_lockdown_value("block: new entry", tmplate);
++ 				update_or_defer_tte(tte2, tmplate, pa, (vm_map_address_t)tte2 & ~ARM_TT_L2_OFFMASK,
++ 				    granule, deferred_ttep_pair, deferred_tte_pair);
++ 			}
++ 		}
+++		apollo_lockdown_value("block: updated", align_start);
++ 		align_start += ARM_TT_L2_SIZE;
++ 	}
++ 
++@@ -1177,6 +1206,7 @@ arm_vm_page_granular_prot(vm_offset_t start, unsigned long size, pmap_paddr_t pa
++ 		arm_vm_page_granular_helper(align_start, _end, _end, pa_offset, pte_prot_APX, pte_prot_XN, granule, guarded, deferred_ttep_pair, deferred_tte_pair);
++ 	}
++ 
+++	apollo_lockdown_value("prot: helpers complete", start);
++ 	if (deferred_ttep_pair[0] != NULL) {
++ #if DEBUG || DEVELOPMENT
++ 		/*
++@@ -1666,6 +1696,8 @@ arm_vm_physmap_init(boot_args *args)
++ void
++ arm_vm_prot_finalize(boot_args * args __unused)
++ {
+++	apollo_lockdown_tracing = true;
+++	bootlog_stage("vm_finalize: entered");
++ 	/*
++ 	 * At this point, we are far enough along in the boot process that it will be
++ 	 * safe to free up all of the memory preceeding the kernel.  It may in fact
++@@ -1682,7 +1714,9 @@ arm_vm_prot_finalize(boot_args * args __unused)
++ 	 * should be immediately followed by XNU's TEXT segment
++ 	 */
++ 
+++	bootlog_stage("vm_finalize: free prefix");
++ 	ml_static_mfree(phystokv(gPhysBase), segLOWEST - gVirtBase);
+++	bootlog_stage("vm_finalize: free prefix returned");
++ 
++ 	/*
++ 	 * KTRR support means we will be mucking with these pages and trying to
++@@ -1694,15 +1728,27 @@ arm_vm_prot_finalize(boot_args * args __unused)
++ 	}
++ 
++ 	/* tighten permissions on kext read only data and code */
+++	bootlog_stage("vm_finalize: protect PRELINKTEXT");
++ 	arm_vm_page_granular_RNX(segPRELINKTEXTB, segSizePRELINKTEXT, ARM64_GRANULE_ALLOW_BLOCK);
+++	bootlog_stage("vm_finalize: protect PRELINKTEXT returned");
+++	bootlog_stage("vm_finalize: protect PLKDATACONST");
++ 	arm_vm_page_granular_RNX(segPLKDATACONSTB, segSizePLKDATACONST, ARM64_GRANULE_ALLOW_BLOCK);
+++	bootlog_stage("vm_finalize: protect PLKDATACONST returned");
++ 
+++	bootlog_stage("vm_finalize: allocate boot CPU stack");
++ 	cpu_stack_alloc(&BootCpuData);
+++	bootlog_stage("vm_finalize: allocate boot CPU stack returned");
+++	bootlog_stage("vm_finalize: replace boot stack");
++ 	arm64_replace_bootstack(&BootCpuData);
+++	bootlog_stage("vm_finalize: replace boot stack returned");
+++	bootlog_stage("vm_finalize: free BOOTDATA");
++ 	ml_static_mfree(phystokv(segBOOTDATAB - gVirtBase + gPhysBase), segSizeBOOTDATA);
+++	bootlog_stage("vm_finalize: free BOOTDATA returned");
++ 
++ #if __ARM_KERNEL_PROTECT__
+++	bootlog_stage("vm_finalize: populate EL0 mappings");
++ 	arm_vm_populate_kernel_el0_mappings();
+++	bootlog_stage("vm_finalize: populate EL0 mappings returned");
++ #endif /* __ARM_KERNEL_PROTECT__ */
++ 
++ #if XNU_MONITOR
++@@ -1765,10 +1811,14 @@ arm_vm_prot_finalize(boot_args * args __unused)
++ 	 */
++ #endif
++ 
+++	bootlog_stage("vm_finalize: protect DATACONST");
++ 	arm_vm_page_granular_RNX(segDATACONSTB, segSizeDATACONST, ARM64_GRANULE_ALLOW_BLOCK);
+++	bootlog_stage("vm_finalize: protect DATACONST returned");
++ 
++ 	__builtin_arm_dsb(DSB_ISH);
+++	bootlog_stage("vm_finalize: flush TLB");
++ 	flush_mmu_tlb();
+++	bootlog_stage("vm_finalize: flush TLB returned");
++ }
++ 
++ /*
++diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
++index 07143d5..e244a53 100644
++--- a/osfmk/arm64/machine_routines.c
+++++ b/osfmk/arm64/machine_routines.c
++@@ -26,6 +26,7 @@
++  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
++  */
++ 
+++#include <arm64/bootlog.h>
++ #include <arm64/machine_machdep.h>
++ #include <arm64/proc_reg.h>
++ #include <arm/machine_cpu.h>
++@@ -558,6 +559,7 @@ static void ml_release_deferred_pages(void);
++ void
++ machine_lockdown(void)
++ {
+++	bootlog_stage("lockdown: entered");
++ 
++ #if CONFIG_SPTM
++ 
++@@ -569,8 +571,11 @@ machine_lockdown(void)
++ #else
++ #endif
++ 
+++	bootlog_stage("lockdown: arm_vm_prot_finalize");
++ 	arm_vm_prot_finalize(PE_state.bootArgs);
+++	bootlog_stage("lockdown: arm_vm_prot_finalize returned");
++ 	ml_release_deferred_pages();
+++	bootlog_stage("lockdown: deferred pages released");
++ 
++ #if CONFIG_KERNEL_INTEGRITY
++ #if KERNEL_INTEGRITY_WT
++@@ -645,6 +650,7 @@ machine_lockdown(void)
++ 	}
++ 
++ 	lockdown_done = 1;
+++	bootlog_stage("lockdown: completed");
++ }
++ 
++ 
+diff --git a/patches/xnu-12377/series b/patches/xnu-12377/series
+index 9a6bfd4..4490318 100644
+--- a/patches/xnu-12377/series
++++ b/patches/xnu-12377/series
+@@ -29,3 +29,5 @@ apollo-bootlog.patch
+ nopac-emulate.patch
+ nopac-user-text.patch
+ apollo-board-hooks.patch
++
++apollo-lockdown-trace.patch
+diff --git a/porting.toml b/porting.toml
+index 0ed72de..a4d9ac7 100644
+--- a/porting.toml
++++ b/porting.toml
+@@ -4,7 +4,7 @@ schema_version = 1
+ name = "apollo"
+ soc = "SM8250"
+ os_profile = "ios-27.0.1-24A446"
+-summary = "Branch ios27: iOS 27.0.1 (arm64e only) on a SoC without pointer authentication. The arm64e kernel with Apple's 24A446 kexts builds on Linux, is rewritten for the Cortex-A77/A55 and boots on the phone as far as machine_lockdown; no root, no user space yet. The iOS 16.5 record of the HakiOS migration is on main."
++summary = "Branch ios27: iOS 27.0.1 (arm64e only) on a SoC without pointer authentication. The arm64e kernel with Apple's 24A446 kexts builds on Linux, is rewritten for the Cortex-A77/A55 and boots on the 6 GiB phone through machine_lockdown to BSD setconf with use_contiguous_hint=0; no root, no user space yet. The iOS 16.5 record of the HakiOS migration is on main."
+ 
+ [[area]]
+ id = "configuration"
+@@ -174,7 +174,7 @@ procedure = ["scripts/apply-unixnu-patches.sh; scripts/install-os-profile.sh; sc
+ findings = ["2026-12-01 host completion: merged references name 2755 and 2265 of 3046 kext-facing targets respectively; the second adds 1041 functions and 27 data. Prelink emits a 95191040-byte collection with 5 unresolved closure references and 53 stubbed functions. The PAC pass rewrites 738006 instructions, verifies none remain in the scanned code and reseals integrity fields. The packaged RAM-boot image is 119375872 bytes and includes the measured 6 GiB DTB, phone Android DTB, pinned trust bundle and RELEASE firmware.", "2026-12-01 local host: the installed LLVM 58c46bae21181fb4240cf964461bea738d96d50e toolchain and ld64 956.6 link the development arm64e native kernel (23872096 bytes, SHA-256 850a19d198548ea39f5a3f032759d6d096165066c160418478618ffff1f681d4). Prelink awaits the merged reference map. The RELEASE UniXNU package and Apollo firmware build. The first-build RELEASE reference was built successfully and its archive entry is now commented out again.", "UniXNU's 56 ARM64 patches against xnu-8796.121.2 (2026-11-12): 44 apply unchanged and are referenced from UniXNU (arch:); 5 are ported in os-profiles/ios-16.5-20F66/patches/xnu-8796 (apple-only-cpu-tunables, external-archive-dependencies, native-aes-personality, source-machine-layer, zzx-pmap-sync-64bit-pa); 3 do not apply to xnu-8796 (pgz-aligned-validation, public-entitlements-header, published-freezer-condition); 4 iPadOS 17 owner/addon/cryptex patches are left out. Both XnuPrelink patches apply unchanged. The resolved 51-patch order applies cleanly to a fresh xnu-8796.121.2 tree.", "zzx-pmap-sync-64bit-pa matters on apollo: 4 GiB of DRAM lies above 4 GiB.", "With UniXNU's Linux toolchain (2026-11-12) xnu-8796.121.2 compiles and links (mach.development.bcm2837) after seven more OS-profile patches: clang-drop-auto-var-init-acknowledgement and clang-uio-stackbuf (current clang), iorpc-kernel-content (the toolchain's iig emits xnu-10063 DriverKit glue), kalloc-pointee-type (os_get_pointee_type backport for C++ void pointers), arm64-kpc-from-xnu-10063 (the 8796 source release omits osfmk/arm64/kpc.c; non-Apple stubs), compile-records (clang -MJ, which the archive builders read) and pthread-jit-entitled-callback (UniXNU's libpthread 519.120.4). ArmDTPlatform, ArmCpu, SoftwareAES, RamBlock, AppleKeyStoreState, corecrypto and libpthread then build against xnu-8796.", "Prelink stops on the iOS 16.5 kernelcache (sha256 e6fa7559...): emit_prelink finds external PC-relative encodings in inline data. With its existing catalogue applied (SHA-256 K, Adler-32 vectors and the Libm pools all match iOS 16.5 too), only 8 words remain, all in com.apple.kec.Libm __TEXT_EXEC (va 0xfffffff005b8d000): 0x11cc, 0x11dc, 0x11ec, 0x11fc and 0x1490, 0x14a0, 0x14d4, 0x14ec. They lie in one block of double-precision constants that starts after the RET at 0x1050 and is read through ADR (targets 0x1068, 0x107c, 0x1088, 0x109c, 0x10c4, 0x14cc). Libm has no symbols, LC_FUNCTION_STARTS or ADRP data references, and no BL target delimits the block end yet.", "The Libm block ends at 0x1520 (2026-11-13): 0x1054-0x1520, 1228 bytes, after the RET at 0x1050 and before the next function's stp x29, x30, [sp, #-0x10]!; 0x151c is zero padding. Libm reads it only through ADR and LDR (literal) from 0xc90-0x1024, and no direct branch lands in it (the boundary rule of UniXNU's scripts/audit-target-libm-inline-data.py). It is the iOS 16.5 counterpart of the iPadOS pool at 0xf60-0x1440. package/prelink/emit_prelink_ios16_5.py adds it (prefix 0000807f0000004100008040db0f493f, sha256 73df5b75...c385f) to emit_prelink.MATH_LITERAL_POOLS, and the OS profile's [kernel.prelink] tool points to it. Prelink then emits kernel.macho (55599104 bytes, sha256 545a58d6...3ee3): 235530 PC-relative encodings preserved, executable bytes unchanged, runtime_qualified and loadable false.", "UniXNU build caching: patches that change exported headers do not reach .cache/fakeroot until its .xnu-<version>-headers stamp and the startup.o.json record are removed.", "The HakiOS apollo drivers depend on HakiOS's shared core patch (input, QMI, lx, audio plug-in layers), which is not in this repository.", "2026-11-13, iOS 27.0.1 on Linux: UniXNU's Linux kernel step is written for the arm64 iOS 17 profile. patches/unixnu/linux-arm64e.patch (against UniXNU 7d85ede, scripts/apply-unixnu-patches.sh) makes it follow the profile: DARWIN_TRIPLE and SDK version from the arch and OS profiles, -fptrauth-function-pointer-type-discrimination and the __ARM_ARCH_8_2__/8_3__ macros Apple clang predefines for arm64e, libcc_kext built for the kernel slice, and build-fileset-release-reference.py ported (host make arguments, the Linux source rewrites before it copies the tree, llvm-lto of the toolchain's LLVM 58c46ba in place of ld's LTO -r step, which cctools-port's ld64 cannot do). Upstream clang has no 4-argument __ptrauth: nopac-upstream-clang-ptrauth-null.patch.", "The 27 profile does not link without UniXNU-sheng's device series: its bring-up patch defines what the 24A446 prelink fixtures bind (unixnu_kernel_stack_shift, ...). The series is carried in patches/xnu-12377/sheng/ (1108068); apollo-board-hooks.patch defines the three board hooks it declares weak, which an arm64e link cannot leave undefined.", "Prelink naming on Linux: with UniXNU's RELEASE reference built by upstream clang + llvm-lto the matcher names 2265 of 3046 kext-facing targets and leaves 40 missing and 1000 stubbed (UniXNU's policy for an Xcode build: 2 and 24); the first boot panicked in corecrypto on an unmapped kernel function. With Apple's kernel.release.t8142 of the macOS 27.0.1 KDK (26A434, xnu-13432.1.9; the kernelcache's kernel is xnu-13432.2.10 RELEASE_ARM64_T8142) and its dSYM's symbols as the reference it names 2755. package/prelink/merge_fileset_maps.py runs the unchanged matcher with both and merges: 5 missing, 53 stubbed. The profile passes the merged map with --fileset-map; its regression_policy is commented out.", "The IPSW's OS and Cryptex1,SystemOS images are AEA archives; UniXNU decrypts them with macOS /usr/bin/aea. package/aea/aea-decrypt.c (OpenSSL HPKE and HKDF, lzfse, lzbitmap; every HMAC verified) with scripts/aea-decrypt.py does it on Linux: OS 9,472,835,584 bytes and SystemOS 5,498,732,544 bytes, both raw APFS containers, which fit the 20 GiB darwin partition. 7-Zip reads them (7z x -tapfs)."]
+ completion = ["Kernel and prelink succeed, payload contains all declared inputs, and the boot image matches the bootloader format and size limit."]
+ limits = ["kernel.macho is an experimental prelink candidate with 5 missing and 53 stubbed kext-to-kernel references; emit_prelink does not qualify runtime behaviour.", "The RELEASE reference archive is commented out in board.toml ([kernel] archives, #REF): it is a naming aid, takes 15 minutes of LTO, and its last build under tree/build/xnu/fileset-reference is reused.", "No userdata image, no Data seed, no runtime payload yet."]
+-next_action = ["Get past machine_lockdown (area arm64e-nopac), then build the userdata image from the two decrypted images and pin their volume UUIDs."]
++next_action = ["Trace BSD setconf/root-device discovery, then build the userdata image from the two decrypted images and pin their volume UUIDs."]
+ evidence = [
+   { kind = "host", command = "./unixnu prelink -D ../UniXNU-apollo", revision = "7d85ede80092050f4d87f72ac7229bb605ce07fb", reference = "https://github.com/UniXNU/UniXNU/commit/7d85ede80092050f4d87f72ac7229bb605ce07fb", result = "CachyOS, /opt/unixnu-linux toolchain, kernelcache e6fa7559...: xnu-8796.121.2 builds and prelink emits kernel.macho sha256 545a58d6c39379daa36c4e4d66f4c2274c8a33bb4845ef09f4c6fc162c853ee3 with the Libm block catalogued (UniXNU-apollo commit carrying package/prelink)." },
+   { kind = "host", command = "scripts/apply-unixnu-patches.sh; scripts/build-kernel.sh; scripts/aea-decrypt.py out/ipsw/24A446/043-69370-711.dmg.aea", revision = "d3802fae034cb2c6ac2f4d7ddf48a440c089263c", reference = "https://github.com/Pistachio-Project/UniXNU-apollo/commit/d3802fae034cb2c6ac2f4d7ddf48a440c089263c", result = "CachyOS: the arm64e xnu-12377.121.6 kernel, the component archives and the LTO RELEASE reference build with upstream clang 24 and llvm-lto; merge_fileset_maps.py names 2755 kext-facing targets through the KDK kernel and adds 1041 functions through the RELEASE reference; both AEA images decrypt with every HMAC verified (SystemOS in 10 s, OS in 21 s)." },
+@@ -188,11 +188,13 @@ paths = ["package/pacstrip/**", "scripts/nopac-kernel.py"]
+ inputs = ["tools/pacstrip and kernel/pacstrip of mateusseiboth/darwin-lisa (MIT), the arm64e rewrite for a CPU without pointer authentication; the phone's CPUs: Cortex-A77 and Cortex-A55, /proc/cpuinfo features fp asimd aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp (no PAuth, JSCVT, FCMA, DIT, FlagM)."]
+ configuration = ["The kernel is built as arm64e exactly as on a SoC with pointer authentication, so the kexts keep their ABI and UniXNU's prelink applies. nopac-native-keys.patch defines NATIVE_PAC_STRIPPED for BCM2837: the key registers and the SCTLR_EL1 key enables are never written. scripts/nopac-kernel.py then rewrites the linked collection.", "User code: nopac-user-text.patch puts executable mappings of arm64e images (exec and mmap) behind the apple-protect pager with a transform that rewrites only the image's code sections; the pager validates the signed page first, so code signing stays enforced. nopac-emulate.patch emulates what still traps (EL0 and EL1): PAC forms, LDRAA/LDRAB, FJCVTZS, DIT, SB, FlagM."]
+ procedure = ["cd package/pacstrip && python3 -m unittest (47 tests: the rewrite table against llvm-mc, the C rewriter and the emulator compiled from the patches); scripts/nopac-kernel.py after the prelink; package/pacstrip/cachemap.py scan DIRECTORY for a dyld shared cache."]
+-findings = ["2026-12-01 on our 6 GiB M2007J3SY: the first XNU RAM boot captured 4716 bytes of console through ramoops. It reaches VM bootstrap, scheduler startup, PE_init_iokit, IONVRAM and machine_lockdown at 0.225 seconds. Android reconnects after 33 seconds and sys.boot_completed returns 1. Image SHA-256 fdccb71746989e175a28ef3634cb7e1ee344bf3863a646ae1e9ae85fee5d4f31, rewritten kernel SHA-256 1888eea8caa12b8fac077949b082a98232b9384c9b78e40556f508675a456597. Device base 9a3b8b7b53b0fa8d859e40ccd92297f3fadc5b76 with local 6 GiB memory changes. This reproduces the upstream last checkpoint; no root volume or userspace run.", "PAC*, AUT* and XPAC* become NOP, the authenticated branches and loads their plain forms, PACGA a deterministic EOR; a pointer is then never signed, and the kernel's own signing code (thread state, chained fixups, the dyld and shared region pagers) stores plain pointers without further patches.", "The rewrite must go by where code is, not by section attributes: xnu's __KLD,__text (arm_init's rebase and sign code) has no instruction attribute, and UniXNU's collection keeps the whole original __TEXT_EXEC while listing only the selected kexts. Missing the first hung the kernel in arm_init; nopac-kernel.py now rewrites every section of executable non-__TEXT segments and the collection's own executable segments (738,006 instructions) and refuses an image with any left.", "Apple's corecrypto kext hashes its own __text in its power-on self-test (HMAC-SHA256, one zero byte as key, compared with __TEXT,__fips_hmacs); after the rewrite the kernel panicked with FIPS Kernel POST Failed (-2074). nopac-kernel.py stores the value again (the algorithm reproduces Apple's stored value on the untouched kernelcache).", "The 24A446 kernelcache has 729,275 PAC instructions and none that need emulation. The iPhone13,1 dyld shared cache (74 files, 4684 images): 32,456,241 instructions to rewrite in 4559 code ranges, 1142 left to the emulator, and 20,869 data words in executable mappings that look like PAC instructions, so a rewrite of whole mappings would corrupt data.", "On the phone (2026-11-13): the rewritten collection passes VM, zone, scheduler, OSLog, corecrypto POST, PE_init_iokit and IONVRAM and stops at the machine_lockdown stage (arm_vm_prot_finalize / ml_release_deferred_pages) 0.22 s after the log opens, without panic text; the phone resets about 6 s later. The ADT properties UniXNU-sheng sets (kernel-ctrr-to-be-enabled 0, vmm-present, sleep-disabled, kern.maxvnodes) did not change it."]
++findings = ["2026-12-01: use_contiguous_hint=0 completes arm_vm_prot_finalize, boot-stack replacement, deferred-page release and machine_lockdown. XNU reaches BSD setconf at 0.268 s (20261201-211007-lockdown-nohint.log). The identical kernel with hints enabled stops in PRELINKTEXT page protection after L3 index 0x180. The fileset collection PRELINKTEXT range 0xfffffff00700c000+0xdd8000 contains native __TEXT at 0xfffffff007184000+0x1a0000; initial __TEXT mappings can carry contiguous hints that the final PRELINKTEXT pass tries to clear. This conflicts with the live-hint assertion in arm_vm_page_granular_helper. The board now disables optional hints from startup. A second boot using the saved board default also completes lockdown at 0.228 s and reaches BSD setconf at 0.267 s (20261201-211304-lockdown-default.log); Android reconnects after 33 s. Checked on xnu-12377.121.6 ac9718fb1af618d5ce8678d0dc6e8a58f252216f; no permission-finalization calls were skipped.", "2026-12-01 on our 6 GiB M2007J3SY: the first XNU RAM boot captured 4716 bytes of console through ramoops. It reaches VM bootstrap, scheduler startup, PE_init_iokit, IONVRAM and machine_lockdown at 0.225 seconds. Android reconnects after 33 seconds and sys.boot_completed returns 1. Image SHA-256 fdccb71746989e175a28ef3634cb7e1ee344bf3863a646ae1e9ae85fee5d4f31, rewritten kernel SHA-256 1888eea8caa12b8fac077949b082a98232b9384c9b78e40556f508675a456597. Device base 9a3b8b7b53b0fa8d859e40ccd92297f3fadc5b76 with local 6 GiB memory changes. This reproduces the upstream last checkpoint; no root volume or userspace run.", "PAC*, AUT* and XPAC* become NOP, the authenticated branches and loads their plain forms, PACGA a deterministic EOR; a pointer is then never signed, and the kernel's own signing code (thread state, chained fixups, the dyld and shared region pagers) stores plain pointers without further patches.", "The rewrite must go by where code is, not by section attributes: xnu's __KLD,__text (arm_init's rebase and sign code) has no instruction attribute, and UniXNU's collection keeps the whole original __TEXT_EXEC while listing only the selected kexts. Missing the first hung the kernel in arm_init; nopac-kernel.py now rewrites every section of executable non-__TEXT segments and the collection's own executable segments (738,006 instructions) and refuses an image with any left.", "Apple's corecrypto kext hashes its own __text in its power-on self-test (HMAC-SHA256, one zero byte as key, compared with __TEXT,__fips_hmacs); after the rewrite the kernel panicked with FIPS Kernel POST Failed (-2074). nopac-kernel.py stores the value again (the algorithm reproduces Apple's stored value on the untouched kernelcache).", "The 24A446 kernelcache has 729,275 PAC instructions and none that need emulation. The iPhone13,1 dyld shared cache (74 files, 4684 images): 32,456,241 instructions to rewrite in 4559 code ranges, 1142 left to the emulator, and 20,869 data words in executable mappings that look like PAC instructions, so a rewrite of whole mappings would corrupt data.", "On the phone (2026-11-13): the rewritten collection passes VM, zone, scheduler, OSLog, corecrypto POST, PE_init_iokit and IONVRAM and stops at the machine_lockdown stage (arm_vm_prot_finalize / ml_release_deferred_pages) 0.22 s after the log opens, without panic text; the phone resets about 6 s later. The ADT properties UniXNU-sheng sets (kernel-ctrr-to-be-enabled 0, vmm-present, sleep-disabled, kern.maxvnodes) did not change it."]
+ completion = ["launchd and the daemons of the unchanged iOS 27 images run on the A77 with code signing enforced, with no instruction left that the CPU lacks outside the emulator's reach."]
+ limits = ["The shared cache's executable mappings are not behind the pager yet, so no arm64e user process can run.", "The user-text pager and the emulator have not executed on the phone.", "Inline data inside kext text (Libm constant blocks) is rewritten like code if a word looks like a PAC instruction; none has been seen to matter."]
+-next_action = ["Find the stop in machine_lockdown (stage marks inside arm_vm_prot_finalize; compare the memory window and the 4 KiB block split with UniXNU-sheng).", "Build the shared cache's code ranges when the cache is mapped and hook vm_shared_region_map_file."]
++next_action = ["Trace the next stop at BSD setconf/root-device discovery, with the verified use_contiguous_hint=0 workaround.", "Build the shared cache's code ranges when the cache is mapped and hook vm_shared_region_map_file."]
+ evidence = [
++  { kind = "host", command = "./unixnu build kernel -D ../UniXNU-apollo-ios27 -j 8; merge_fileset_maps.py; ./unixnu prelink; scripts/nopac-kernel.py; ./unixnu payload; ./unixnu bootimg", revision = "ddc90b415230d8b74a207b34cb586af0b0e7feec", reference = "patches/xnu-12377/apollo-lockdown-trace.patch", result = "xnu-12377.121.6 native diagnostic kernel compiles and links; refreshed merged map 18348 functions/798 data; no-PAC rewrite reports 738004 instructions and successful integrity reseal. Saved board default adds use_contiguous_hint=0." },
++  { kind = "device", command = "scripts/bootcycle.sh lockdown-default", revision = "ddc90b415230d8b74a207b34cb586af0b0e7feec", reference = ".cache/bootlogs/20261201-211304-lockdown-default.log", result = "6 GiB M2007J3SY, RAM boot: arm_vm_prot_finalize and deferred-page release return, lockdown completes at 0.228 s, BSD initialization reaches setconf at 0.267 s. Android reconnects after 33 s and sys.boot_completed returns 1. Repeats the successful nohint override run. Image SHA-256 d6734ab091d929038c0e10ce8f9158ca8e6ea06121f889c2532d514b5234347a. No root volume/userspace result." },
+   { kind = "host", command = "cd package/pacstrip && python3 -m unittest; scripts/build-kernel.sh", revision = "d3802fae034cb2c6ac2f4d7ddf48a440c089263c", reference = "https://github.com/Pistachio-Project/UniXNU-apollo/commit/d3802fae034cb2c6ac2f4d7ddf48a440c089263c", result = "CachyOS, /opt/unixnu-linux toolchain: 47 tests pass; the 24A446 collection (95,158,272 bytes) is emitted with 5 missing and 53 stubbed references and rewritten: 738,006 instructions, none left in executable segments, corecrypto kext HMAC stored again, source corecrypto sealed again." },
+   { kind = "device", command = "./unixnu payload --trust-cache out/ipsw/24A446/trustcache-iphone13.bundle; ./unixnu bootimg; scripts/bootcycle.sh fileset-6", revision = "d3802fae034cb2c6ac2f4d7ddf48a440c089263c", reference = "https://github.com/Pistachio-Project/UniXNU-apollo/commit/d3802fae034cb2c6ac2f4d7ddf48a440c089263c", result = "Xiaomi Mi 10T M2007J3SY, RELEASE firmware uefi-apollo f072eb8, fastboot boot from RAM: Darwin Kernel Version 25.5.0 DEVELOPMENT_ARM64_BCM2837 runs on the Cortex-A77 through VM bootstrap, zone_init, OSLog, corecrypto POST, PE_init_iokit, IONVRAM and early_boot; the last stage in the log is machine_lockdown at 0.225 s, no panic text, the phone resets and LineageOS returns 4716 bytes of console through pstore." },
+ ]
+@@ -205,10 +207,12 @@ paths = ["scripts/check-*", "scripts/probe-*", "scripts/probe.sh", "scripts/boot
+ inputs = ["HakiOS's driver traces (frame pacing, hitch tracer) and the firmware log exporter."]
+ configuration = ["apollo_frames=1 apollo_hitch=1 in the HakiOS patches."]
+ procedure = ["Follow https://unixnu.com/porting/log-capture."]
+-findings = ["2026-12-01 our first XNU cycle returns automatically to Android and recovers a 4716-byte console log. The final record is [0.225] machine_lockdown, with no later checkpoint or panic text. The previous Android console was captured separately before this run; the new log begins with Darwin Kernel Version 25.5.0. Local run name first-xnu-6gb.", "HakiOS traced animation hitches of 65-235 ms to frames arriving late from CoreAnimation, not to the display or GPU path.", "2026-11-13: the kernel console comes back without a serial port. apollo-bootlog.patch copies the console and kprintf into Android's ramoops console zone (boot-args bootlog=0xb0000000 bootlog-size=0x200000) in Linux's persistent_ram layout; after the reset LineageOS publishes it as /sys/fs/pstore/console-ramoops-0 (a few flipped bits per kilobyte after a reset). bootlog-reset=N resets through PSCI after N seconds, a panic resets 5 s after its text, bootlog-wdt=0x17c10000 feeds the watchdog the firmware armed, and the stage names of UniXNU's boot-progress patch are written with a time stamp. scripts/bootcycle.sh runs one cycle (adb reboot bootloader, fastboot boot, wait for Android, pull the log) in about 45 s with no key press.", "UniXNU's entry probe works on the Linux-built kernel for the stage bars and the timed reset (scripts/probe.sh asks one reset-after question); its panic screen does not fit: the code is 0xa27 bytes and the padding after the kernel entry ends 0x57 bytes short."]
++findings = ["2026-12-01 lockdown diagnosis: apollo-lockdown-trace.patch adds persistent bootlog checkpoints around machine_lockdown, arm_vm_prot_finalize memory protections, boot-stack replacement, and deferred-page release in xnu-12377.121.6 (ac9718fb1af618d5ce8678d0dc6e8a58f252216f). First traced host build passed; device log 20261201-205947-lockdown-trace.log returns from prefix release and stops at PRELINKTEXT protection. Second trace compiled and recorded PRELINKTEXT start/size, its L3 table and indexes through 0x180. The same traced kernel with use_contiguous_hint=0 completed lockdown and reached BSD setconf. Detailed tracing is retained for bring-up. Baseline device commit aab3364445ebc4750e939ac5449b6aa81f351799 stops at machine_lockdown.", "2026-12-01 our first XNU cycle returns automatically to Android and recovers a 4716-byte console log. The final record is [0.225] machine_lockdown, with no later checkpoint or panic text. The previous Android console was captured separately before this run; the new log begins with Darwin Kernel Version 25.5.0. Local run name first-xnu-6gb.", "HakiOS traced animation hitches of 65-235 ms to frames arriving late from CoreAnimation, not to the display or GPU path.", "2026-11-13: the kernel console comes back without a serial port. apollo-bootlog.patch copies the console and kprintf into Android's ramoops console zone (boot-args bootlog=0xb0000000 bootlog-size=0x200000) in Linux's persistent_ram layout; after the reset LineageOS publishes it as /sys/fs/pstore/console-ramoops-0 (a few flipped bits per kilobyte after a reset). bootlog-reset=N resets through PSCI after N seconds, a panic resets 5 s after its text, bootlog-wdt=0x17c10000 feeds the watchdog the firmware armed, and the stage names of UniXNU's boot-progress patch are written with a time stamp. scripts/bootcycle.sh runs one cycle (adb reboot bootloader, fastboot boot, wait for Android, pull the log) in about 45 s with no key press.", "UniXNU's entry probe works on the Linux-built kernel for the stage bars and the timed reset (scripts/probe.sh asks one reset-after question); its panic screen does not fit: the code is 0xa27 bytes and the padding after the kernel entry ends 0x57 bytes short."]
+ completion = ["Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
+ limits = ["The log needs the kernel to reach arm_vm_init's end; before that only the entry probe speaks."]
+ next_action = ["Enable the firmware log exporter in uefi-apollo."]
+ evidence = [
++  { kind = "host", command = "./unixnu build kernel -D ../UniXNU-apollo-ios27 -j 8; merge_fileset_maps.py; ./unixnu prelink; scripts/nopac-kernel.py; ./unixnu payload; ./unixnu bootimg", revision = "ddc90b415230d8b74a207b34cb586af0b0e7feec", reference = "patches/xnu-12377/apollo-lockdown-trace.patch", result = "xnu-12377.121.6 native diagnostic kernel compiles and links; refreshed merged map 18348 functions/798 data; no-PAC rewrite reports 738004 instructions and successful integrity reseal. Saved board default adds use_contiguous_hint=0." },
++  { kind = "device", command = "scripts/bootcycle.sh lockdown-default", revision = "ddc90b415230d8b74a207b34cb586af0b0e7feec", reference = ".cache/bootlogs/20261201-211304-lockdown-default.log", result = "6 GiB M2007J3SY, RAM boot: arm_vm_prot_finalize and deferred-page release return, lockdown completes at 0.228 s, BSD initialization reaches setconf at 0.267 s. Android reconnects after 33 s and sys.boot_completed returns 1. Repeats the successful nohint override run. Image SHA-256 d6734ab091d929038c0e10ce8f9158ca8e6ea06121f889c2532d514b5234347a. No root volume/userspace result." },
+   { kind = "device", command = "scripts/bootcycle.sh", revision = "d3802fae034cb2c6ac2f4d7ddf48a440c089263c", reference = "https://github.com/Pistachio-Project/UniXNU-apollo/commit/d3802fae034cb2c6ac2f4d7ddf48a440c089263c", result = "Mi 10T, LineageOS: six consecutive cycles (adb reboot bootloader, fastboot boot of a 119 MB image, kernel run, self reset, console pulled from /sys/fs/pstore/console-ramoops-0) of about 45 s each without a key press; a panic text and the timed stage marks are readable in the pulled log." },
+ ]
