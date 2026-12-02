@@ -1,0 +1,111 @@
+[0.000] kprintf
+Darwin Kernel Version 25.5.0: Tue Dec  1 19:17:48 CST 2026; hayden:ios-obj/DEVELOPMENT_ARM64_BCM2837
+[0.000] vm_mem_bootstrap
+[0.000] pmap_steal
+pmap_startup() init/release time: 13079 microsec
+vm_page_bootstrap: 41422 free pages, 24114 wired pages
+VM bootstrap: 30 maps, 128 entries and 16 nodes available
+Enable all vm_debug options with boot-arg vm_debug=1
+[0.028] kmem
+Maximum number of VM swap files: 5
+compressor              : 0xfffffff03f865000 - 0xfffffff077874000 (896M)
+ipc_kernel_map          : 0xfffffff077874000 - 0xfffffff079874000 (32M)
+bufferhdr               : 0xfffffff079874000 - 0xfffffff0798f2000 (504K)
+zone_meta               : 0xfffffff0798f2000 - 0xfffffff07f9b7000 (96M)
+gIOKitPageableFixed     : 0xfffffff07f9b7000 - 0xfffffff0df9b7000 (1536M)
+kmem_io                 : 0xfffffff0df9b7000 - 0xfffffff11f9b7000 (1024M)
+bsd_pageable            : 0xfffffff11f9b7000 - 0xfffffff120239000 (8M)
+zones                   : 0xfffffff120239000 - 0xfffffff720239000 (24G)
+kmem_data_private_range : 0xfffffff720239000 - 0xfffffff8be87a000 (6G)
+kmem_ptr_range_0        : 0xfffffff8be87a000 - 0xfffffffa5cebb000 (6G)
+kmem_data_shared_range  : 0xfffffffa5cebb000 - 0xfffffffbfb4fc000 (6G)
+ipc_kernel_copy_map     : 0xfffffffbfb4fc000 - 0xfffffffbfbcfc000 (8M)
+mb                      : 0xfffffffbfbcfc000 - 0xfffffffbffcfc000 (64M)
+vm: "vm_compressor_mode" is 32
+[0.029] zalloc
+Unable to find vm tag  for btlog
+zone_init: map VM    0xfffffff120239000:0xfffffff20689e000 (3686M, 3686M usable)
+zone_init: map RO    0xfffffff20689e000:0xfffffff253575000 (1228M, 1228M usable)
+zone_init: map GEN0  0xfffffff253575000:0xfffffff339bda000 (3686M, 3686M usable)
+zone_init: map GEN1  0xfffffff339bda000:0xfffffff42023f000 (3686M, 3686M usable)
+zone_init: map GEN2  0xfffffff42023f000:0xfffffff5068a5000 (3686M, 3686M usable)
+zone_init: map GEN3  0xfffffff5068a5000:0xfffffff5ecf0b000 (3686M, 3686M usable)
+zone_init: map DATA  0xfffffff5ecf0b000:0xfffffff720239000 (4915M, 4915M usable)
+zone_init: metadata  0xfffffff079902000:0xfffffff07f902000 (96M)
+zone_init: metabits  0xfffffff07f902000:0xfffffff07f9a7000 (660K)
+zone_init: extra     0:0 (0B)
+VM bootstrap done: 28 maps, 104 entries and 12 nodes left
+[0.059] atm_init
+[0.059] ktrace
+[0.062] percpu
+[0.062] sched
+standard timeslicing quantum is 10000 us
+standard background quantum is 2500 us
+[0.062] event
+[0.062] codesigning
+[0.062] oslog
+OSLog stream configured: stream: 8192 bytes, cache: 2112 bytes
+OSLog stream verification: 0
+Long logs support configured: size: 16384
+Log queues configured: slot count: 72, per-slot size: 32768, total size: 2359296
+Firehose configured: 16 chunks, 8 io pages
+[0.066] UBSan minimal runtime init
+[0.066] trap_telemetry_init
+[trap_telemetry] trap_telemetry_init
+[0.066] console_init
+[0.066] stackshot_init
+[0.066] mac_policy_init
+[0.066] mach_ipc
+mig_table_max_displ = 90 mach_kobj_count = 381
+[0.067] PMAP_ACTIVATE_KERNEL
+[0.067] mapping_free_prime
+[0.067] machine_init
+debug_log_init: Error!! gPanicBase is still not initialized
+[0.067] thread_machine_init_template
+[0.067] clock_init
+[0.067] thread_group_init
+[0.068] coalitions_init
+[0.069] code_signing_init
+[0.069] task_init
+[0.071] thread_init
+[0.071] restartable_init
+[0.071] workq_init
+[0.071] turnstiles_init
+[0.071] page_worker_init
+[0.071] mach_init_activity_id
+[0.071] exception_init
+[0.071] sfi_init
+[0.071] kernel_thread_create
+[0.073] load_context - done
+[0.073] idle_thread_create
+[0.073] sched_startup
+[0.073] thread_daemon_init
+[0.073] thread_call
+[0.074] thread_bind
+[0.074] mapping_adjust
+[0.074] clock_service_create
+[0.074] kdp_init
+debug_log_init: Error!! gPanicBase is still not initialized
+kdp_core zlib memory 0x7000
+Serial requested, consistent debug disabled or debug boot arg not present, configuring debugging over serial
+[0.074] sysctl
+[0.153] PE_init_iokit
+iBoot version: 
+iBoot Stage 2 version: 
+IONVRAM.cpp:start:1447 - ...
+IONVRAM.cpp:initImageFormat:1586 - NVRAM size is 8192 bytes
+IONVRAM.cpp:getNVRAMProperties:1340 - _bankSize=0x2000, _bankCount=0x1, _currentBank=0
+IONVRAMCHRPHandler.cpp:unserializeImage:487 - NVRAM : commonPartitionOffset - 0x30, commonPartitionSize - 0x800, systemPartitionOffset - 0xffffffff, systemPartitionSize - 0
+IONVRAMCHRPHandler.cpp:unserializeVariables:584 - _commonSize 0x800, _systemSize 0
+IONVRAM.cpp:handleEphDM:1373 - ephemeral-data-mode not supported
+[0.187] early_boot
+vm: creating swapout thread
+vm: creating swapfile creation thread
+vm: creating swapfile GC thread
+lockdown_mode: lockdown mode in nvram is off
+[0.188] mac_policy_initmach
+[0.225] vnguard_policy_init
+[0.225] dtrace_early_init
+[0.225] trust_cache_init
+[0.225] OSKextRemoveKextBootstrap
+[0.225] machine_lockdown
