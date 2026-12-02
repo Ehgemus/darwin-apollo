@@ -19,7 +19,7 @@ The SM8250 Cortex-A77/A55 cores lack pointer authentication. The upstream approa
 | Userspace | Shared-cache mappings await pager integration, user-text pager and emulator await device execution |
 | Diagnostics | Kernel console recovered through Android ramoops after a RAM boot and reset |
 
-These are the upstream authors' recorded results. Our own host build and handset runs are pending. The detailed record contains older iOS 16.5 entries alongside newer findings. Cross-check its next-action fields against the current profile and source before using them. See the [full record](https://github.com/Pistachio-Project/UniXNU-apollo/blob/9a3b8b7b53b0fa8d859e40ccd92297f3fadc5b76/porting.toml).
+These are the upstream authors' recorded results. Our 2026-12-01 host build first reproduced the machine_lockdown checkpoint. Tracing and disabling contiguous-page hints then let two RAM boots complete lockdown and reach BSD setconf. See our [session record](session-2026-12-01.md) for revisions, image hashes, and observations. The detailed record contains older iOS 16.5 entries alongside newer findings. Cross-check its next-action fields against the current profile and source before using them. See the [full record](https://github.com/Pistachio-Project/UniXNU-apollo/blob/9a3b8b7b53b0fa8d859e40ccd92297f3fadc5b76/porting.toml).
 
 ## Supporting references
 
@@ -33,4 +33,4 @@ These are the upstream authors' recorded results. Our own host build and handset
 1. Resolve the exact UniXNU, UEFI, and toolchain revisions used with this device snapshot.
 2. Reproduce the upstream host build and record inputs, hashes, and prelink diagnostics.
 3. Verify the arriving handset's RAM variant and memory map against the selected device source.
-4. Reproduce the firmware menu and kernel-entry milestones, then investigate the recorded `machine_lockdown` stop.
+4. Preserve the verified firmware/kernel milestones and investigate BSD `setconf` and root-device discovery.

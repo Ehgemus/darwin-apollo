@@ -1,0 +1,24 @@
+{
+  "device_revision": "ddc90b415230d8b74a207b34cb586af0b0e7feec",
+  "xnu_revision": "ac9718fb1af618d5ce8678d0dc6e8a58f252216f",
+  "profile": "ios-27.0.1-24A446",
+  "workaround": "use_contiguous_hint=0",
+  "test": "lockdown-default",
+  "result": "machine_lockdown completes at 0.228 s; BSD setconf at 0.267 s; Android ADB reconnects after 33 s",
+  "files": {
+    "boot_image": {
+      "bytes": 119375872,
+      "sha256": "d6734ab091d929038c0e10ce8f9158ca8e6ea06121f889c2532d514b5234347a"
+    },
+    "rewritten_kernel": {
+      "bytes": 95191040,
+      "sha256": "f242363ded4525ce53954aad8f4ffd59e6c7b68ff0abdb8edd22d84f85ccc257"
+    },
+    "native_kernel": {
+      "bytes": 23872832,
+      "sha256": "2983da06d28bfa78403f86e9a858b71d9df3b43d17f3a436cb381dbf5fc9cc22"
+    }
+  },
+  "evidence_revision": "0a290a86a4333d9e88b617458946f661488976db",
+  "android_boot_completed": "1"
+}

@@ -1,0 +1,364 @@
+diff --git a/README.md b/README.md
+index 211bcc1..712df41 100644
+--- a/README.md
++++ b/README.md
+@@ -8,7 +8,7 @@ pointer authentication. This branch builds the arm64e kernel with Apple's 24A446
+ it for these CPUs ([package/pacstrip](package/pacstrip), from
+ [darwin-lisa](https://github.com/mateusseiboth/darwin-lisa)) and boots it on the phone from RAM.
+ 
+-Status: **the 6 GiB handset completes `machine_lockdown` with `use_contiguous_hint=0` and reaches BSD `setconf`; no root volume and no user space yet.** The porting
++Status: **the 6 GiB handset completes `machine_lockdown` with `use_contiguous_hint=0` and passes BSD `setconf`'s IOBSD matching stage; it now waits for root media, with no root volume and no user space yet.** The porting
+ record ([porting.toml](porting.toml)) is the authoritative statement of what is measured, what is planned
+ and what is blocked; start with its areas `arm64e-nopac`, `packaging` and `diagnostics`. The iOS 16.5 port
+ from [HakiOS](https://github.com/oosexgang/hackios-xnu-kernel) is on `main`.
+diff --git a/board.toml b/board.toml
+index b10320f..99e5535 100644
+--- a/board.toml
++++ b/board.toml
+@@ -122,6 +122,9 @@ vmm-present = 1
+ # SoCs). Without it the iOS 27 kernel stopped in machine_lockdown on apollo (boot log 2026-11-13, fileset-5).
+ kernel-ctrr-to-be-enabled = 0
+ 
++# Historical upstream layout only: our 2026-12-01 GPT has no darwin partition.
++# Current userdata is sda34, LBAs 2883584..30935034 (4096-byte); these
++# proposed darwin LBAs currently overlap Android userdata. Revalidate before image work.
+ # The Darwin partition HakiOS carved after userdata (scripts/gpt-carve-darwin.py): LUN 0
+ # entry 35, GPT name "darwin", 20 GiB. Measured 2026-11-12 from /sys/class/block/sda35
+ # (start 205535232, size 41945048 in 512-byte units). UniXNU's own procedure names this
+diff --git a/package/prelink/merge_fileset_maps.py b/package/prelink/merge_fileset_maps.py
+index 970fdf2..30ff845 100644
+--- a/package/prelink/merge_fileset_maps.py
++++ b/package/prelink/merge_fileset_maps.py
+@@ -21,11 +21,66 @@ import contextlib
+ import hashlib
+ import io
+ import json
++import re
+ import sys
+ from collections import Counter
+ from pathlib import Path
+ 
+ 
++
++def complete_vnode_descriptors(raw, native_data, pairing):
++    """Bind vnode descriptors by their own readable names, not neighboring data.
++
++    Checked on xnu-12377.121.6 with the 24A446 collection. A missing searchfs
++    descriptor otherwise keeps its original address, which overlaps native
++    zone_array after relocation and faults in vfs_fsadd's vector assignment.
++    """
++    from kc_image import Image
++
++    cache = Image(raw)
++    original = Image(raw, cache.entries['com.apple.kernel'][1])
++    native = Image(native_data)
++    native_fixups = native.fixups()
++    named = {}
++    for address, symbols in native.symbols().items():
++        for symbol in symbols:
++            if not re.fullmatch(r'_vnop_.*_desc', symbol):
++                continue
++            pointer = native_fixups.get(address + 8)
++            label = native.cstring(pointer[0]) if pointer else None
++            if label:
++                if label in named:
++                    raise ValueError(f'Ambiguous native vnode descriptor {label}')
++                named[label] = (address, symbol)
++
++    candidates = {}
++    for site, pointer in cache.fixups().items():
++        section = original.section(site)
++        if not section or section['segment'] != '__DATA':
++            continue
++        label = original.cstring(pointer[0])
++        if label in named and original.read(site - 8, 4) == bytes(4):
++            candidates.setdefault(label, []).append(site - 8)
++
++    added = []
++    for label, addresses in candidates.items():
++        if len(addresses) != 1:
++            raise ValueError(f'Ambiguous original vnode descriptor {label}')
++        address = addresses[0]
++        target, symbol = named[label]
++        old = pairing['data'].get(hex(address))
++        if old and int(old['native'], 16) != target:
++            raise ValueError(f'Conflicting vnode descriptor mapping for {label}')
++        if not old:
++            pairing['data'][hex(address)] = {
++                'native': hex(target), 'name': symbol, 'how': 'vnode-descriptor-name',
++                'sections': ['__DATA,__data', '__DATA,__data'],
++            }
++            added.append(symbol)
++    pairing['vnode_descriptor_audit'] = {'verified': len(candidates), 'added': added}
++    print(f'vnode descriptors: {len(candidates)} identities verified; added {added}')
++
++
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+     parser.add_argument('--kit', required=True, type=Path, help='kits/XnuPrelink of the UniXNU checkout or build tree')
+@@ -60,12 +115,14 @@ def main():
+                         'kext_targets_named_alone': named, 'added': dict(added)})
+         print(f'{reference.name}: names {named} of {pairing["stats"]["kext_targets"]} kext-facing targets alone'
+               + (f', adds {added["functions"]} functions and {added["data"]} data' if len(sources) > 1 else ''))
++    complete_vnode_descriptors(raw, native, merged)
+     merged.pop('reference_sha256', None)
+     merged['merged_references'] = sources
+     merged['functions'] = dict(sorted(merged['functions'].items(), key=lambda item: int(item[0], 16)))
+     merged['data'] = dict(sorted(merged['data'].items(), key=lambda item: int(item[0], 16)))
+     merged['stats']['functions_matched'] = len(merged['functions'])
+     merged['stats']['data_matched'] = len(merged['data'])
++    merged['stats']['data_by_method'] = dict(Counter(value['how'] for value in merged['data'].values()))
+     args.output.write_text(json.dumps(merged, indent=2) + '\n')
+     print(f'{args.output}: {len(merged["functions"])} functions, {len(merged["data"])} data')
+ 
+diff --git a/patches/xnu-12377/apollo-root-discovery-trace.patch b/patches/xnu-12377/apollo-root-discovery-trace.patch
+new file mode 100644
+index 0000000..8f1a55a
+--- /dev/null
++++ b/patches/xnu-12377/apollo-root-discovery-trace.patch
+@@ -0,0 +1,164 @@
++diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
++index 6b0c57b..c77f9e8 100644
++--- a/bsd/kern/bsd_init.c
+++++ b/bsd/kern/bsd_init.c
++@@ -1,3 +1,4 @@
+++extern void bootlog_stage(const char *);
++ #include <kern/boot_progress.h>
++ /*
++  * Copyright (c) 2000-2021 Apple Inc. All rights reserved.
++@@ -1349,7 +1350,9 @@ setconf(void)
++ 	u_int32_t       flags;
++ 	kern_return_t   err;
++ 
+++	bootlog_stage("root: setconf entered");
++ 	err = IOFindBSDRoot(rootdevice, sizeof(rootdevice), &rootdev, &flags);
+++	bootlog_stage("root: IOFindBSDRoot returned");
++ 	if (err) {
++ 		printf("setconf: IOFindBSDRoot returned an error (%d);"
++ 		    "setting rootdevice to 'sd0a'.\n", err);     /* XXX DEBUG TEMP */
++diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
++index 2b49e3c..86016c2 100644
++--- a/iokit/bsddev/IOKitBSDInit.cpp
+++++ b/iokit/bsddev/IOKitBSDInit.cpp
++@@ -25,6 +25,7 @@
++  *
++  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
++  */
+++extern "C" void bootlog_stage(const char *);
++ #include <IOKit/IOBSD.h>
++ #include <IOKit/IOLib.h>
++ #include <IOKit/IOService.h>
++@@ -766,14 +767,49 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
++ 
++ 	int xchar, dchar;
++ 
+++	/* Apollo root diagnosis, checked on xnu-12377.121.6. */
+++	bootlog_stage("root: IOFindBSDRoot entered");
+++	bootlog_stage("root: service tree before IOBSD wait");
+++	IORegistryIterator *apollo_iter = IORegistryIterator::iterateOver(gIOServicePlane);
+++	if (apollo_iter) {
+++		IORegistryEntry *apollo_entry;
+++		unsigned apollo_entries = 0;
+++		while ((apollo_entry = apollo_iter->getNextObjectRecursive()) && apollo_entries++ < 256) {
+++			bootlog_stage(apollo_entry->getName(gIOServicePlane));
+++			bootlog_stage(apollo_entry->getMetaClass()->getClassName());
+++		}
+++		apollo_iter->release();
+++	}
+++	IORegistryEntry *apollo_chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+++	if (apollo_chosen) {
+++		OSData *apollo_root = OSDynamicCast(OSData, apollo_chosen->getProperty("root-matching"));
+++		if (apollo_root && apollo_root->getLength()) {
+++			bootlog_stage("root: chosen root-matching");
+++			OSSerialize *apollo_xml = OSSerialize::withCapacity(512);
+++			if (apollo_xml) {
+++				OSObject *apollo_dict = OSUnserializeXML((const char *)apollo_root->getBytesNoCopy());
+++				if (apollo_dict) {
+++					if (apollo_dict->serialize(apollo_xml)) { bootlog_stage(apollo_xml->text()); }
+++					apollo_dict->release();
+++				}
+++				apollo_xml->release();
+++			}
+++		}
+++		apollo_chosen->release();
+++	}
+++	bootlog_stage("root: service tree printed");
+++
++ 	// stall here for anyone matching on the IOBSD resource to finish (filesystems)
++ 	matching = IOService::serviceMatching(gIOResourcesKey);
++ 	assert(matching);
++ 	matching->setObject(gIOResourceMatchedKey, gIOBSDKey);
++ 
+++	bootlog_stage("root: waiting for IOBSD matched");
++ 	if ((service = IOService::waitForMatchingService(matching, 30ULL * kSecondScale))) {
+++		bootlog_stage("root: IOBSD matched");
++ 		OSSafeReleaseNULL(service);
++ 	} else {
+++		bootlog_stage("root: IOBSD wait timed out");
++ 		IOLog("!BSD\n");
++ 	}
++ 	matching->release();
++@@ -784,6 +820,7 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
++ 		IOSleep( 5 * 1000 );
++ 	}
++ 
+++	bootlog_stage("root: allocate boot variables");
++ 	str = OSDataAllocation<char>( kMaxPathBuf + kMaxBootVar, OSAllocateMemory );
++ 	if (!str) {
++ 		return kIOReturnNoMemory;
++@@ -795,9 +832,12 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
++ 		rdBootVar[0] = 0;
++ 	}
++ 
+++	bootlog_stage("root: inspect chosen");
++ 	if ((regEntry = IORegistryEntry::fromPath( "/chosen", gIODTPlane ))) {
++ 		do {
+++			bootlog_stage("root: di_root_ramfile");
++ 			di_root_ramfile(regEntry);
+++			bootlog_stage("root: di_root_ramfile returned");
++ 			OSObject* unserializedContainer = NULL;
++ 			data = OSDynamicCast(OSData, regEntry->getProperty( "root-matching" ));
++ 			if (data) {
++@@ -835,6 +875,7 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
++ //	It will become /dev/mdx, where x is 0-f.
++ //
++ 
+++	bootlog_stage("root: inspect RAMDisk");
++ 	if (!didRam) {                                                                                           /* Have we already build this ram disk? */
++ 		didRam = 1;                                                                                             /* Remember we did this */
++ 		if ((regEntry = IORegistryEntry::fromPath( "/chosen/memory-map", gIODTPlane ))) {        /* Find the map node */
++@@ -901,6 +942,7 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
++ 		}
++ 	}
++ 
+++	bootlog_stage("root: build root matching dictionary");
++ 	if ((!matching) && rdBootVar[0]) {
++ 		// by BSD name
++ 		look = rdBootVar;
++@@ -947,6 +989,7 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
++ 		}
++ 	}
++ 
+++	bootlog_stage("root: matching dictionary ready");
++ 	if (gIOKitDebug & kIOWaitQuietBeforeRoot) {
++ 		IOLog( "Waiting for matching to complete\n" );
++ 		IOService::getPlatform()->waitQuiet();
++@@ -972,7 +1015,9 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
++ 		t.tv_sec = ROOTDEVICETIMEOUT;
++ 		t.tv_nsec = 0;
++ 		matching->retain();
+++		bootlog_stage("root: waiting for root service");
++ 		service = IOService::waitForService( matching, &t );
+++		bootlog_stage("root: root service wait returned");
++ 		if ((-1 != wdt) && (!service || (mountAttempts == 10))) {
++ #if !XNU_TARGET_OS_OSX || !defined(__arm64__)
++ 			PE_display_icon( 0, "noroot");
++diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
++index b53a865..835a02c 100644
++--- a/osfmk/kern/debug.c
+++++ b/osfmk/kern/debug.c
++@@ -1253,6 +1253,23 @@ panic_trap_to_debugger(const char *panic_format_str, va_list *panic_args, unsign
++ {
++ #pragma clang diagnostic pop
++ 
+++#if __arm64__
+++	/* Apollo persistent panic evidence, checked on xnu-12377.121.6.
+++	 * Copy the arguments so the regular panic handler still receives them. */
+++	extern void bootlog_stage(const char *);
+++	static bool apollo_logging_panic;
+++	if (!apollo_logging_panic) {
+++		apollo_logging_panic = true;
+++		bootlog_stage("root: panic entered");
+++		char apollo_message[512];
+++		va_list apollo_args;
+++		va_copy(apollo_args, *panic_args);
+++		vsnprintf(apollo_message, sizeof(apollo_message), panic_format_str, apollo_args);
+++		va_end(apollo_args);
+++		bootlog_stage(apollo_message);
+++	}
+++#endif
+++
++ #if defined(__x86_64__) && (DEVELOPMENT || DEBUG)
++ 	read_lbr();
++ #endif
+diff --git a/patches/xnu-12377/series b/patches/xnu-12377/series
+index 4490318..eccd7d0 100644
+--- a/patches/xnu-12377/series
++++ b/patches/xnu-12377/series
+@@ -31,3 +31,6 @@ nopac-user-text.patch
+ apollo-board-hooks.patch
+ 
+ apollo-lockdown-trace.patch
++
++# Root-device discovery diagnostics, xnu-12377.121.6
++apollo-root-discovery-trace.patch
+diff --git a/porting.toml b/porting.toml
+index a4d9ac7..a2984c6 100644
+--- a/porting.toml
++++ b/porting.toml
+@@ -4,7 +4,7 @@ schema_version = 1
+ name = "apollo"
+ soc = "SM8250"
+ os_profile = "ios-27.0.1-24A446"
+-summary = "Branch ios27: iOS 27.0.1 (arm64e only) on a SoC without pointer authentication. The arm64e kernel with Apple's 24A446 kexts builds on Linux, is rewritten for the Cortex-A77/A55 and boots on the 6 GiB phone through machine_lockdown to BSD setconf with use_contiguous_hint=0; no root, no user space yet. The iOS 16.5 record of the HakiOS migration is on main."
++summary = "Branch ios27: iOS 27.0.1 (arm64e only) on a SoC without pointer authentication. The arm64e kernel with Apple's 24A446 kexts builds on Linux, is rewritten for the Cortex-A77/A55 and boots on the 6 GiB phone through machine_lockdown and IOBSD matching to the root-service wait with use_contiguous_hint=0; no root, no user space yet. The iOS 16.5 record of the HakiOS migration is on main."
+ 
+ [[area]]
+ id = "configuration"
+@@ -73,11 +73,13 @@ paths = ["scripts/gpt-carve-darwin.py", "scripts/darwin-write.py"]
+ inputs = ["UFS on SM8250 at 0x1d84000; HakiOS's Darwin partition carved from userdata (entry 34 of LUN 0)."]
+ configuration = ["RamBlock root for bring-up, as HakiOS runs from RAM; [userdata] points at the darwin partition, LBAs 25691904-30935034 (4096-byte)."]
+ procedure = ["Follow https://unixnu.com/porting/dual-system-partition with scripts/gpt-carve-darwin.py."]
+-findings = ["HakiOS keeps the system in RAM for a session; persistent /private/var is still in progress on apollo."]
++findings = ["2026-12-01 read-only handset inventory: LUN0 is 30935040 logical blocks of 4096 bytes. Both GPT header CRCs and the primary table CRC pass, and primary/backup tables match. Partition 34 userdata spans 2883584..30935034 (114898743296 bytes); no darwin or unixnu partition exists. The inherited board userdata window 25691904..30935034 overlaps current Android userdata and is only an upstream layout. Raw GPT backups stay private under device-baseline-2026-12-01/partitions. No partition/image writes performed. The host cache has kernel/trust inputs, no OS/SystemOS root images.", "HakiOS keeps the system in RAM for a session; persistent /private/var is still in progress on apollo."]
+ completion = ["Root: the configured volume mounts and launchd starts. Persistence: writes survive reboot within the allocated Data region."]
+ limits = ["No UFS driver for SM8250 in the catalog; ShengUfs is SM8550-only."]
+-next_action = ["Check unixnu userdata against the darwin partition, then the UFS path."]
+-evidence = []
++next_action = ["The IOBSD registration crash is resolved; implement a read-only SM8250 storage provider and verify the original OS volume UUIDs. Prepare a separate reviewed storage layout before any partition changes."]
++evidence = [
++  { kind = "host", command = "./unixnu build kernel; merge_fileset_maps.py with vnode descriptor audit; ./unixnu prelink; scripts/nopac-kernel.py; ./unixnu payload; ./unixnu bootimg", revision = "d8e07d07e0ed05e7a785fb0059e70d69cc78a5b1", reference = "package/prelink/merge_fileset_maps.py", result = "Native diagnostic kernel compiles on xnu-12377.121.6. All 63 vnode descriptor identities verified; missing searchfs data mapping added, 799 total data mappings. Conflict negative check rejects wrong target; emitted import points to native descriptor at 0xfffffff00b846be8." },
++  { kind = "device", command = "scripts/bootcycle.sh root-vnop", revision = "d8e07d07e0ed05e7a785fb0059e70d69cc78a5b1", reference = ".cache/bootlogs/20261201-214835-root-vnop.log", result = "6 GiB Apollo RAM boot: lockdown completes, IOBSD matching completes at 0.279 s, chosen/RAMDisk parsing and root matching dictionary creation return, then waits for root service without the previous vfs_fsadd panic. Timed reset; Android reconnects after 72 s and boot_completed=1. No root mount or userspace run. Image SHA-256 f8099da8983c165cd4d4ef1a7152a16e7ec1930af1a89b69ac7c2a37ca735e2b." },]
+ 
+ [[area]]
+ id = "display"
+@@ -171,11 +173,13 @@ paths = ["patches/**", "package/userland/**", "package/prelink/**", "package/aea
+ inputs = ["patches/xnu/0001-0002 from HakiOS (against xnu-8796.121.2 plus HakiOS's core patch); UniXNU's arch series (written for xnu-10063)."]
+ configuration = ["board.toml selects soc, os and device series; the OS series os-profiles/ios-16.5-20F66/patches/xnu/series replaces arch:patches/xnu/series. Device patch series lists the HakiOS patches commented out."]
+ procedure = ["scripts/apply-unixnu-patches.sh; scripts/install-os-profile.sh; scripts/fetch-kernelcache.sh; then scripts/build-kernel.sh (unixnu build kernel, merge_fileset_maps.py, unixnu prelink, nopac-kernel.py), ./unixnu payload --trust-cache out/ipsw/24A446/trustcache-iphone13.bundle and ./unixnu bootimg from the UniXNU checkout."]
+-findings = ["2026-12-01 host completion: merged references name 2755 and 2265 of 3046 kext-facing targets respectively; the second adds 1041 functions and 27 data. Prelink emits a 95191040-byte collection with 5 unresolved closure references and 53 stubbed functions. The PAC pass rewrites 738006 instructions, verifies none remain in the scanned code and reseals integrity fields. The packaged RAM-boot image is 119375872 bytes and includes the measured 6 GiB DTB, phone Android DTB, pinned trust bundle and RELEASE firmware.", "2026-12-01 local host: the installed LLVM 58c46bae21181fb4240cf964461bea738d96d50e toolchain and ld64 956.6 link the development arm64e native kernel (23872096 bytes, SHA-256 850a19d198548ea39f5a3f032759d6d096165066c160418478618ffff1f681d4). Prelink awaits the merged reference map. The RELEASE UniXNU package and Apollo firmware build. The first-build RELEASE reference was built successfully and its archive entry is now commented out again.", "UniXNU's 56 ARM64 patches against xnu-8796.121.2 (2026-11-12): 44 apply unchanged and are referenced from UniXNU (arch:); 5 are ported in os-profiles/ios-16.5-20F66/patches/xnu-8796 (apple-only-cpu-tunables, external-archive-dependencies, native-aes-personality, source-machine-layer, zzx-pmap-sync-64bit-pa); 3 do not apply to xnu-8796 (pgz-aligned-validation, public-entitlements-header, published-freezer-condition); 4 iPadOS 17 owner/addon/cryptex patches are left out. Both XnuPrelink patches apply unchanged. The resolved 51-patch order applies cleanly to a fresh xnu-8796.121.2 tree.", "zzx-pmap-sync-64bit-pa matters on apollo: 4 GiB of DRAM lies above 4 GiB.", "With UniXNU's Linux toolchain (2026-11-12) xnu-8796.121.2 compiles and links (mach.development.bcm2837) after seven more OS-profile patches: clang-drop-auto-var-init-acknowledgement and clang-uio-stackbuf (current clang), iorpc-kernel-content (the toolchain's iig emits xnu-10063 DriverKit glue), kalloc-pointee-type (os_get_pointee_type backport for C++ void pointers), arm64-kpc-from-xnu-10063 (the 8796 source release omits osfmk/arm64/kpc.c; non-Apple stubs), compile-records (clang -MJ, which the archive builders read) and pthread-jit-entitled-callback (UniXNU's libpthread 519.120.4). ArmDTPlatform, ArmCpu, SoftwareAES, RamBlock, AppleKeyStoreState, corecrypto and libpthread then build against xnu-8796.", "Prelink stops on the iOS 16.5 kernelcache (sha256 e6fa7559...): emit_prelink finds external PC-relative encodings in inline data. With its existing catalogue applied (SHA-256 K, Adler-32 vectors and the Libm pools all match iOS 16.5 too), only 8 words remain, all in com.apple.kec.Libm __TEXT_EXEC (va 0xfffffff005b8d000): 0x11cc, 0x11dc, 0x11ec, 0x11fc and 0x1490, 0x14a0, 0x14d4, 0x14ec. They lie in one block of double-precision constants that starts after the RET at 0x1050 and is read through ADR (targets 0x1068, 0x107c, 0x1088, 0x109c, 0x10c4, 0x14cc). Libm has no symbols, LC_FUNCTION_STARTS or ADRP data references, and no BL target delimits the block end yet.", "The Libm block ends at 0x1520 (2026-11-13): 0x1054-0x1520, 1228 bytes, after the RET at 0x1050 and before the next function's stp x29, x30, [sp, #-0x10]!; 0x151c is zero padding. Libm reads it only through ADR and LDR (literal) from 0xc90-0x1024, and no direct branch lands in it (the boundary rule of UniXNU's scripts/audit-target-libm-inline-data.py). It is the iOS 16.5 counterpart of the iPadOS pool at 0xf60-0x1440. package/prelink/emit_prelink_ios16_5.py adds it (prefix 0000807f0000004100008040db0f493f, sha256 73df5b75...c385f) to emit_prelink.MATH_LITERAL_POOLS, and the OS profile's [kernel.prelink] tool points to it. Prelink then emits kernel.macho (55599104 bytes, sha256 545a58d6...3ee3): 235530 PC-relative encodings preserved, executable bytes unchanged, runtime_qualified and loadable false.", "UniXNU build caching: patches that change exported headers do not reach .cache/fakeroot until its .xnu-<version>-headers stamp and the startup.o.json record are removed.", "The HakiOS apollo drivers depend on HakiOS's shared core patch (input, QMI, lx, audio plug-in layers), which is not in this repository.", "2026-11-13, iOS 27.0.1 on Linux: UniXNU's Linux kernel step is written for the arm64 iOS 17 profile. patches/unixnu/linux-arm64e.patch (against UniXNU 7d85ede, scripts/apply-unixnu-patches.sh) makes it follow the profile: DARWIN_TRIPLE and SDK version from the arch and OS profiles, -fptrauth-function-pointer-type-discrimination and the __ARM_ARCH_8_2__/8_3__ macros Apple clang predefines for arm64e, libcc_kext built for the kernel slice, and build-fileset-release-reference.py ported (host make arguments, the Linux source rewrites before it copies the tree, llvm-lto of the toolchain's LLVM 58c46ba in place of ld's LTO -r step, which cctools-port's ld64 cannot do). Upstream clang has no 4-argument __ptrauth: nopac-upstream-clang-ptrauth-null.patch.", "The 27 profile does not link without UniXNU-sheng's device series: its bring-up patch defines what the 24A446 prelink fixtures bind (unixnu_kernel_stack_shift, ...). The series is carried in patches/xnu-12377/sheng/ (1108068); apollo-board-hooks.patch defines the three board hooks it declares weak, which an arm64e link cannot leave undefined.", "Prelink naming on Linux: with UniXNU's RELEASE reference built by upstream clang + llvm-lto the matcher names 2265 of 3046 kext-facing targets and leaves 40 missing and 1000 stubbed (UniXNU's policy for an Xcode build: 2 and 24); the first boot panicked in corecrypto on an unmapped kernel function. With Apple's kernel.release.t8142 of the macOS 27.0.1 KDK (26A434, xnu-13432.1.9; the kernelcache's kernel is xnu-13432.2.10 RELEASE_ARM64_T8142) and its dSYM's symbols as the reference it names 2755. package/prelink/merge_fileset_maps.py runs the unchanged matcher with both and merges: 5 missing, 53 stubbed. The profile passes the merged map with --fileset-map; its regression_policy is commented out.", "The IPSW's OS and Cryptex1,SystemOS images are AEA archives; UniXNU decrypts them with macOS /usr/bin/aea. package/aea/aea-decrypt.c (OpenSSL HPKE and HKDF, lzfse, lzbitmap; every HMAC verified) with scripts/aea-decrypt.py does it on Linux: OS 9,472,835,584 bytes and SystemOS 5,498,732,544 bytes, both raw APFS containers, which fit the 20 GiB darwin partition. 7-Zip reads them (7z x -tapfs)."]
++findings = ["2026-12-01 root investigation: persistent panic capture identifies a data abort in vfs_fsadd at relocated PC 0xfffffff00afade60, native vfs_fsadd+0x368. The vnode descriptor pointer 0xfffffff00b890900 lands in native zone_array, yielding invalid vdesc_offset 0x1010144. In the original pinned collection this address (before slide) is vnop_searchfs_desc. Auditing descriptor name-pointer fixups verifies 63 original/native identities; only vnop_searchfs_desc is absent from the merged data map. merge_fileset_maps.py now completes those exact-name bindings, rejects ambiguity/conflicts, and records its audit. Host prelink succeeds with 799 data mappings. A conflicting searchfs mapping is rejected in a negative check. The emitted collection import is verified to target native vnop_searchfs_desc at 0xfffffff00b846be8. RAM test root-vnop completes the IOBSD match at 0.279 s and reaches the root service wait without the prior panic; the kernel timed reset returns Android after 72 s.", "2026-12-01 host completion: merged references name 2755 and 2265 of 3046 kext-facing targets respectively; the second adds 1041 functions and 27 data. Prelink emits a 95191040-byte collection with 5 unresolved closure references and 53 stubbed functions. The PAC pass rewrites 738006 instructions, verifies none remain in the scanned code and reseals integrity fields. The packaged RAM-boot image is 119375872 bytes and includes the measured 6 GiB DTB, phone Android DTB, pinned trust bundle and RELEASE firmware.", "2026-12-01 local host: the installed LLVM 58c46bae21181fb4240cf964461bea738d96d50e toolchain and ld64 956.6 link the development arm64e native kernel (23872096 bytes, SHA-256 850a19d198548ea39f5a3f032759d6d096165066c160418478618ffff1f681d4). Prelink awaits the merged reference map. The RELEASE UniXNU package and Apollo firmware build. The first-build RELEASE reference was built successfully and its archive entry is now commented out again.", "UniXNU's 56 ARM64 patches against xnu-8796.121.2 (2026-11-12): 44 apply unchanged and are referenced from UniXNU (arch:); 5 are ported in os-profiles/ios-16.5-20F66/patches/xnu-8796 (apple-only-cpu-tunables, external-archive-dependencies, native-aes-personality, source-machine-layer, zzx-pmap-sync-64bit-pa); 3 do not apply to xnu-8796 (pgz-aligned-validation, public-entitlements-header, published-freezer-condition); 4 iPadOS 17 owner/addon/cryptex patches are left out. Both XnuPrelink patches apply unchanged. The resolved 51-patch order applies cleanly to a fresh xnu-8796.121.2 tree.", "zzx-pmap-sync-64bit-pa matters on apollo: 4 GiB of DRAM lies above 4 GiB.", "With UniXNU's Linux toolchain (2026-11-12) xnu-8796.121.2 compiles and links (mach.development.bcm2837) after seven more OS-profile patches: clang-drop-auto-var-init-acknowledgement and clang-uio-stackbuf (current clang), iorpc-kernel-content (the toolchain's iig emits xnu-10063 DriverKit glue), kalloc-pointee-type (os_get_pointee_type backport for C++ void pointers), arm64-kpc-from-xnu-10063 (the 8796 source release omits osfmk/arm64/kpc.c; non-Apple stubs), compile-records (clang -MJ, which the archive builders read) and pthread-jit-entitled-callback (UniXNU's libpthread 519.120.4). ArmDTPlatform, ArmCpu, SoftwareAES, RamBlock, AppleKeyStoreState, corecrypto and libpthread then build against xnu-8796.", "Prelink stops on the iOS 16.5 kernelcache (sha256 e6fa7559...): emit_prelink finds external PC-relative encodings in inline data. With its existing catalogue applied (SHA-256 K, Adler-32 vectors and the Libm pools all match iOS 16.5 too), only 8 words remain, all in com.apple.kec.Libm __TEXT_EXEC (va 0xfffffff005b8d000): 0x11cc, 0x11dc, 0x11ec, 0x11fc and 0x1490, 0x14a0, 0x14d4, 0x14ec. They lie in one block of double-precision constants that starts after the RET at 0x1050 and is read through ADR (targets 0x1068, 0x107c, 0x1088, 0x109c, 0x10c4, 0x14cc). Libm has no symbols, LC_FUNCTION_STARTS or ADRP data references, and no BL target delimits the block end yet.", "The Libm block ends at 0x1520 (2026-11-13): 0x1054-0x1520, 1228 bytes, after the RET at 0x1050 and before the next function's stp x29, x30, [sp, #-0x10]!; 0x151c is zero padding. Libm reads it only through ADR and LDR (literal) from 0xc90-0x1024, and no direct branch lands in it (the boundary rule of UniXNU's scripts/audit-target-libm-inline-data.py). It is the iOS 16.5 counterpart of the iPadOS pool at 0xf60-0x1440. package/prelink/emit_prelink_ios16_5.py adds it (prefix 0000807f0000004100008040db0f493f, sha256 73df5b75...c385f) to emit_prelink.MATH_LITERAL_POOLS, and the OS profile's [kernel.prelink] tool points to it. Prelink then emits kernel.macho (55599104 bytes, sha256 545a58d6...3ee3): 235530 PC-relative encodings preserved, executable bytes unchanged, runtime_qualified and loadable false.", "UniXNU build caching: patches that change exported headers do not reach .cache/fakeroot until its .xnu-<version>-headers stamp and the startup.o.json record are removed.", "The HakiOS apollo drivers depend on HakiOS's shared core patch (input, QMI, lx, audio plug-in layers), which is not in this repository.", "2026-11-13, iOS 27.0.1 on Linux: UniXNU's Linux kernel step is written for the arm64 iOS 17 profile. patches/unixnu/linux-arm64e.patch (against UniXNU 7d85ede, scripts/apply-unixnu-patches.sh) makes it follow the profile: DARWIN_TRIPLE and SDK version from the arch and OS profiles, -fptrauth-function-pointer-type-discrimination and the __ARM_ARCH_8_2__/8_3__ macros Apple clang predefines for arm64e, libcc_kext built for the kernel slice, and build-fileset-release-reference.py ported (host make arguments, the Linux source rewrites before it copies the tree, llvm-lto of the toolchain's LLVM 58c46ba in place of ld's LTO -r step, which cctools-port's ld64 cannot do). Upstream clang has no 4-argument __ptrauth: nopac-upstream-clang-ptrauth-null.patch.", "The 27 profile does not link without UniXNU-sheng's device series: its bring-up patch defines what the 24A446 prelink fixtures bind (unixnu_kernel_stack_shift, ...). The series is carried in patches/xnu-12377/sheng/ (1108068); apollo-board-hooks.patch defines the three board hooks it declares weak, which an arm64e link cannot leave undefined.", "Prelink naming on Linux: with UniXNU's RELEASE reference built by upstream clang + llvm-lto the matcher names 2265 of 3046 kext-facing targets and leaves 40 missing and 1000 stubbed (UniXNU's policy for an Xcode build: 2 and 24); the first boot panicked in corecrypto on an unmapped kernel function. With Apple's kernel.release.t8142 of the macOS 27.0.1 KDK (26A434, xnu-13432.1.9; the kernelcache's kernel is xnu-13432.2.10 RELEASE_ARM64_T8142) and its dSYM's symbols as the reference it names 2755. package/prelink/merge_fileset_maps.py runs the unchanged matcher with both and merges: 5 missing, 53 stubbed. The profile passes the merged map with --fileset-map; its regression_policy is commented out.", "The IPSW's OS and Cryptex1,SystemOS images are AEA archives; UniXNU decrypts them with macOS /usr/bin/aea. package/aea/aea-decrypt.c (OpenSSL HPKE and HKDF, lzfse, lzbitmap; every HMAC verified) with scripts/aea-decrypt.py does it on Linux: OS 9,472,835,584 bytes and SystemOS 5,498,732,544 bytes, both raw APFS containers, which fit the 20 GiB darwin partition. 7-Zip reads them (7z x -tapfs)."]
+ completion = ["Kernel and prelink succeed, payload contains all declared inputs, and the boot image matches the bootloader format and size limit."]
+ limits = ["kernel.macho is an experimental prelink candidate with 5 missing and 53 stubbed kext-to-kernel references; emit_prelink does not qualify runtime behaviour.", "The RELEASE reference archive is commented out in board.toml ([kernel] archives, #REF): it is a naming aid, takes 15 minutes of LTO, and its last build under tree/build/xnu/fileset-reference is reused.", "No userdata image, no Data seed, no runtime payload yet."]
+-next_action = ["Trace BSD setconf/root-device discovery, then build the userdata image from the two decrypted images and pin their volume UUIDs."]
++next_action = ["Implement a read-only SM8250 storage provider; fetch and verify actual OS/root volume identities before planning a handset storage image."]
+ evidence = [
++  { kind = "host", command = "./unixnu build kernel; merge_fileset_maps.py with vnode descriptor audit; ./unixnu prelink; scripts/nopac-kernel.py; ./unixnu payload; ./unixnu bootimg", revision = "d8e07d07e0ed05e7a785fb0059e70d69cc78a5b1", reference = "package/prelink/merge_fileset_maps.py", result = "Native diagnostic kernel compiles on xnu-12377.121.6. All 63 vnode descriptor identities verified; missing searchfs data mapping added, 799 total data mappings. Conflict negative check rejects wrong target; emitted import points to native descriptor at 0xfffffff00b846be8." },
++  { kind = "device", command = "scripts/bootcycle.sh root-vnop", revision = "d8e07d07e0ed05e7a785fb0059e70d69cc78a5b1", reference = ".cache/bootlogs/20261201-214835-root-vnop.log", result = "6 GiB Apollo RAM boot: lockdown completes, IOBSD matching completes at 0.279 s, chosen/RAMDisk parsing and root matching dictionary creation return, then waits for root service without the previous vfs_fsadd panic. Timed reset; Android reconnects after 72 s and boot_completed=1. No root mount or userspace run. Image SHA-256 f8099da8983c165cd4d4ef1a7152a16e7ec1930af1a89b69ac7c2a37ca735e2b." },
+   { kind = "host", command = "./unixnu prelink -D ../UniXNU-apollo", revision = "7d85ede80092050f4d87f72ac7229bb605ce07fb", reference = "https://github.com/UniXNU/UniXNU/commit/7d85ede80092050f4d87f72ac7229bb605ce07fb", result = "CachyOS, /opt/unixnu-linux toolchain, kernelcache e6fa7559...: xnu-8796.121.2 builds and prelink emits kernel.macho sha256 545a58d6c39379daa36c4e4d66f4c2274c8a33bb4845ef09f4c6fc162c853ee3 with the Libm block catalogued (UniXNU-apollo commit carrying package/prelink)." },
+   { kind = "host", command = "scripts/apply-unixnu-patches.sh; scripts/build-kernel.sh; scripts/aea-decrypt.py out/ipsw/24A446/043-69370-711.dmg.aea", revision = "d3802fae034cb2c6ac2f4d7ddf48a440c089263c", reference = "https://github.com/Pistachio-Project/UniXNU-apollo/commit/d3802fae034cb2c6ac2f4d7ddf48a440c089263c", result = "CachyOS: the arm64e xnu-12377.121.6 kernel, the component archives and the LTO RELEASE reference build with upstream clang 24 and llvm-lto; merge_fileset_maps.py names 2755 kext-facing targets through the KDK kernel and adds 1041 functions through the RELEASE reference; both AEA images decrypt with every HMAC verified (SystemOS in 10 s, OS in 21 s)." },
+ ]
+@@ -191,7 +195,7 @@ procedure = ["cd package/pacstrip && python3 -m unittest (47 tests: the rewrite
+ findings = ["2026-12-01: use_contiguous_hint=0 completes arm_vm_prot_finalize, boot-stack replacement, deferred-page release and machine_lockdown. XNU reaches BSD setconf at 0.268 s (20261201-211007-lockdown-nohint.log). The identical kernel with hints enabled stops in PRELINKTEXT page protection after L3 index 0x180. The fileset collection PRELINKTEXT range 0xfffffff00700c000+0xdd8000 contains native __TEXT at 0xfffffff007184000+0x1a0000; initial __TEXT mappings can carry contiguous hints that the final PRELINKTEXT pass tries to clear. This conflicts with the live-hint assertion in arm_vm_page_granular_helper. The board now disables optional hints from startup. A second boot using the saved board default also completes lockdown at 0.228 s and reaches BSD setconf at 0.267 s (20261201-211304-lockdown-default.log); Android reconnects after 33 s. Checked on xnu-12377.121.6 ac9718fb1af618d5ce8678d0dc6e8a58f252216f; no permission-finalization calls were skipped.", "2026-12-01 on our 6 GiB M2007J3SY: the first XNU RAM boot captured 4716 bytes of console through ramoops. It reaches VM bootstrap, scheduler startup, PE_init_iokit, IONVRAM and machine_lockdown at 0.225 seconds. Android reconnects after 33 seconds and sys.boot_completed returns 1. Image SHA-256 fdccb71746989e175a28ef3634cb7e1ee344bf3863a646ae1e9ae85fee5d4f31, rewritten kernel SHA-256 1888eea8caa12b8fac077949b082a98232b9384c9b78e40556f508675a456597. Device base 9a3b8b7b53b0fa8d859e40ccd92297f3fadc5b76 with local 6 GiB memory changes. This reproduces the upstream last checkpoint; no root volume or userspace run.", "PAC*, AUT* and XPAC* become NOP, the authenticated branches and loads their plain forms, PACGA a deterministic EOR; a pointer is then never signed, and the kernel's own signing code (thread state, chained fixups, the dyld and shared region pagers) stores plain pointers without further patches.", "The rewrite must go by where code is, not by section attributes: xnu's __KLD,__text (arm_init's rebase and sign code) has no instruction attribute, and UniXNU's collection keeps the whole original __TEXT_EXEC while listing only the selected kexts. Missing the first hung the kernel in arm_init; nopac-kernel.py now rewrites every section of executable non-__TEXT segments and the collection's own executable segments (738,006 instructions) and refuses an image with any left.", "Apple's corecrypto kext hashes its own __text in its power-on self-test (HMAC-SHA256, one zero byte as key, compared with __TEXT,__fips_hmacs); after the rewrite the kernel panicked with FIPS Kernel POST Failed (-2074). nopac-kernel.py stores the value again (the algorithm reproduces Apple's stored value on the untouched kernelcache).", "The 24A446 kernelcache has 729,275 PAC instructions and none that need emulation. The iPhone13,1 dyld shared cache (74 files, 4684 images): 32,456,241 instructions to rewrite in 4559 code ranges, 1142 left to the emulator, and 20,869 data words in executable mappings that look like PAC instructions, so a rewrite of whole mappings would corrupt data.", "On the phone (2026-11-13): the rewritten collection passes VM, zone, scheduler, OSLog, corecrypto POST, PE_init_iokit and IONVRAM and stops at the machine_lockdown stage (arm_vm_prot_finalize / ml_release_deferred_pages) 0.22 s after the log opens, without panic text; the phone resets about 6 s later. The ADT properties UniXNU-sheng sets (kernel-ctrr-to-be-enabled 0, vmm-present, sleep-disabled, kern.maxvnodes) did not change it."]
+ completion = ["launchd and the daemons of the unchanged iOS 27 images run on the A77 with code signing enforced, with no instruction left that the CPU lacks outside the emulator's reach."]
+ limits = ["The shared cache's executable mappings are not behind the pager yet, so no arm64e user process can run.", "The user-text pager and the emulator have not executed on the phone.", "Inline data inside kext text (Libm constant blocks) is rewritten like code if a word looks like a PAC instruction; none has been seen to matter."]
+-next_action = ["Trace the next stop at BSD setconf/root-device discovery, with the verified use_contiguous_hint=0 workaround.", "Build the shared cache's code ranges when the cache is mapped and hook vm_shared_region_map_file."]
++next_action = ["Root discovery now reaches the real root-service wait; add a bounded storage provider and verified root image.", "Build the shared cache's code ranges when the cache is mapped and hook vm_shared_region_map_file."]
+ evidence = [
+   { kind = "host", command = "./unixnu build kernel -D ../UniXNU-apollo-ios27 -j 8; merge_fileset_maps.py; ./unixnu prelink; scripts/nopac-kernel.py; ./unixnu payload; ./unixnu bootimg", revision = "ddc90b415230d8b74a207b34cb586af0b0e7feec", reference = "patches/xnu-12377/apollo-lockdown-trace.patch", result = "xnu-12377.121.6 native diagnostic kernel compiles and links; refreshed merged map 18348 functions/798 data; no-PAC rewrite reports 738004 instructions and successful integrity reseal. Saved board default adds use_contiguous_hint=0." },
+   { kind = "device", command = "scripts/bootcycle.sh lockdown-default", revision = "ddc90b415230d8b74a207b34cb586af0b0e7feec", reference = ".cache/bootlogs/20261201-211304-lockdown-default.log", result = "6 GiB M2007J3SY, RAM boot: arm_vm_prot_finalize and deferred-page release return, lockdown completes at 0.228 s, BSD initialization reaches setconf at 0.267 s. Android reconnects after 33 s and sys.boot_completed returns 1. Repeats the successful nohint override run. Image SHA-256 d6734ab091d929038c0e10ce8f9158ca8e6ea06121f889c2532d514b5234347a. No root volume/userspace result." },
+@@ -207,11 +211,13 @@ paths = ["scripts/check-*", "scripts/probe-*", "scripts/probe.sh", "scripts/boot
+ inputs = ["HakiOS's driver traces (frame pacing, hitch tracer) and the firmware log exporter."]
+ configuration = ["apollo_frames=1 apollo_hitch=1 in the HakiOS patches."]
+ procedure = ["Follow https://unixnu.com/porting/log-capture."]
+-findings = ["2026-12-01 lockdown diagnosis: apollo-lockdown-trace.patch adds persistent bootlog checkpoints around machine_lockdown, arm_vm_prot_finalize memory protections, boot-stack replacement, and deferred-page release in xnu-12377.121.6 (ac9718fb1af618d5ce8678d0dc6e8a58f252216f). First traced host build passed; device log 20261201-205947-lockdown-trace.log returns from prefix release and stops at PRELINKTEXT protection. Second trace compiled and recorded PRELINKTEXT start/size, its L3 table and indexes through 0x180. The same traced kernel with use_contiguous_hint=0 completed lockdown and reached BSD setconf. Detailed tracing is retained for bring-up. Baseline device commit aab3364445ebc4750e939ac5449b6aa81f351799 stops at machine_lockdown.", "2026-12-01 our first XNU cycle returns automatically to Android and recovers a 4716-byte console log. The final record is [0.225] machine_lockdown, with no later checkpoint or panic text. The previous Android console was captured separately before this run; the new log begins with Darwin Kernel Version 25.5.0. Local run name first-xnu-6gb.", "HakiOS traced animation hitches of 65-235 ms to frames arriving late from CoreAnimation, not to the display or GPU path.", "2026-11-13: the kernel console comes back without a serial port. apollo-bootlog.patch copies the console and kprintf into Android's ramoops console zone (boot-args bootlog=0xb0000000 bootlog-size=0x200000) in Linux's persistent_ram layout; after the reset LineageOS publishes it as /sys/fs/pstore/console-ramoops-0 (a few flipped bits per kilobyte after a reset). bootlog-reset=N resets through PSCI after N seconds, a panic resets 5 s after its text, bootlog-wdt=0x17c10000 feeds the watchdog the firmware armed, and the stage names of UniXNU's boot-progress patch are written with a time stamp. scripts/bootcycle.sh runs one cycle (adb reboot bootloader, fastboot boot, wait for Android, pull the log) in about 45 s with no key press.", "UniXNU's entry probe works on the Linux-built kernel for the stage bars and the timed reset (scripts/probe.sh asks one reset-after question); its panic screen does not fit: the code is 0xa27 bytes and the padding after the kernel entry ends 0x57 bytes short."]
++findings = ["2026-12-01 root discovery diagnosis: apollo-root-discovery-trace.patch adds setconf/IOFindBSDRoot checkpoints, a pre-wait IOKit service-tree dump, and markers around the IOBSD wait, chosen/RAMDisk parsing and root service wait. Checked against prepared xnu-12377.121.6 ac9718fb1af618d5ce8678d0dc6e8a58f252216f on device base 0a290a86a4333d9e88b617458946f661488976db. First trace compiled and RAM-booted: stops in the initial IOBSD matching wait before disk matching. Disabling the APSS watchdog did not change the result (root-wdt-off run). The follow-up trace compiled and captured a data abort in vfs_fsadd+0x368 at 0.278 s. A missing vnode descriptor import was corrected in the map builder; root-vnop then passes IOBSD matching and reaches the root-service wait.", "2026-12-01 lockdown diagnosis: apollo-lockdown-trace.patch adds persistent bootlog checkpoints around machine_lockdown, arm_vm_prot_finalize memory protections, boot-stack replacement, and deferred-page release in xnu-12377.121.6 (ac9718fb1af618d5ce8678d0dc6e8a58f252216f). First traced host build passed; device log 20261201-205947-lockdown-trace.log returns from prefix release and stops at PRELINKTEXT protection. Second trace compiled and recorded PRELINKTEXT start/size, its L3 table and indexes through 0x180. The same traced kernel with use_contiguous_hint=0 completed lockdown and reached BSD setconf. Detailed tracing is retained for bring-up. Baseline device commit aab3364445ebc4750e939ac5449b6aa81f351799 stops at machine_lockdown.", "2026-12-01 our first XNU cycle returns automatically to Android and recovers a 4716-byte console log. The final record is [0.225] machine_lockdown, with no later checkpoint or panic text. The previous Android console was captured separately before this run; the new log begins with Darwin Kernel Version 25.5.0. Local run name first-xnu-6gb.", "HakiOS traced animation hitches of 65-235 ms to frames arriving late from CoreAnimation, not to the display or GPU path.", "2026-11-13: the kernel console comes back without a serial port. apollo-bootlog.patch copies the console and kprintf into Android's ramoops console zone (boot-args bootlog=0xb0000000 bootlog-size=0x200000) in Linux's persistent_ram layout; after the reset LineageOS publishes it as /sys/fs/pstore/console-ramoops-0 (a few flipped bits per kilobyte after a reset). bootlog-reset=N resets through PSCI after N seconds, a panic resets 5 s after its text, bootlog-wdt=0x17c10000 feeds the watchdog the firmware armed, and the stage names of UniXNU's boot-progress patch are written with a time stamp. scripts/bootcycle.sh runs one cycle (adb reboot bootloader, fastboot boot, wait for Android, pull the log) in about 45 s with no key press.", "UniXNU's entry probe works on the Linux-built kernel for the stage bars and the timed reset (scripts/probe.sh asks one reset-after question); its panic screen does not fit: the code is 0xa27 bytes and the padding after the kernel entry ends 0x57 bytes short."]
+ completion = ["Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
+ limits = ["The log needs the kernel to reach arm_vm_init's end; before that only the entry probe speaks."]
+ next_action = ["Enable the firmware log exporter in uefi-apollo."]
+ evidence = [
++  { kind = "host", command = "./unixnu build kernel; merge_fileset_maps.py with vnode descriptor audit; ./unixnu prelink; scripts/nopac-kernel.py; ./unixnu payload; ./unixnu bootimg", revision = "d8e07d07e0ed05e7a785fb0059e70d69cc78a5b1", reference = "package/prelink/merge_fileset_maps.py", result = "Native diagnostic kernel compiles on xnu-12377.121.6. All 63 vnode descriptor identities verified; missing searchfs data mapping added, 799 total data mappings. Conflict negative check rejects wrong target; emitted import points to native descriptor at 0xfffffff00b846be8." },
++  { kind = "device", command = "scripts/bootcycle.sh root-vnop", revision = "d8e07d07e0ed05e7a785fb0059e70d69cc78a5b1", reference = ".cache/bootlogs/20261201-214835-root-vnop.log", result = "6 GiB Apollo RAM boot: lockdown completes, IOBSD matching completes at 0.279 s, chosen/RAMDisk parsing and root matching dictionary creation return, then waits for root service without the previous vfs_fsadd panic. Timed reset; Android reconnects after 72 s and boot_completed=1. No root mount or userspace run. Image SHA-256 f8099da8983c165cd4d4ef1a7152a16e7ec1930af1a89b69ac7c2a37ca735e2b." },
+   { kind = "host", command = "./unixnu build kernel -D ../UniXNU-apollo-ios27 -j 8; merge_fileset_maps.py; ./unixnu prelink; scripts/nopac-kernel.py; ./unixnu payload; ./unixnu bootimg", revision = "ddc90b415230d8b74a207b34cb586af0b0e7feec", reference = "patches/xnu-12377/apollo-lockdown-trace.patch", result = "xnu-12377.121.6 native diagnostic kernel compiles and links; refreshed merged map 18348 functions/798 data; no-PAC rewrite reports 738004 instructions and successful integrity reseal. Saved board default adds use_contiguous_hint=0." },
+   { kind = "device", command = "scripts/bootcycle.sh lockdown-default", revision = "ddc90b415230d8b74a207b34cb586af0b0e7feec", reference = ".cache/bootlogs/20261201-211304-lockdown-default.log", result = "6 GiB M2007J3SY, RAM boot: arm_vm_prot_finalize and deferred-page release return, lockdown completes at 0.228 s, BSD initialization reaches setconf at 0.267 s. Android reconnects after 33 s and sys.boot_completed returns 1. Repeats the successful nohint override run. Image SHA-256 d6734ab091d929038c0e10ce8f9158ca8e6ea06121f889c2532d514b5234347a. No root volume/userspace result." },
+   { kind = "device", command = "scripts/bootcycle.sh", revision = "d3802fae034cb2c6ac2f4d7ddf48a440c089263c", reference = "https://github.com/Pistachio-Project/UniXNU-apollo/commit/d3802fae034cb2c6ac2f4d7ddf48a440c089263c", result = "Mi 10T, LineageOS: six consecutive cycles (adb reboot bootloader, fastboot boot of a 119 MB image, kernel run, self reset, console pulled from /sys/fs/pstore/console-ramoops-0) of about 45 s each without a key press; a panic text and the timed stage marks are readable in the pulled log." },

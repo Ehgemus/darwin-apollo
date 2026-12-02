@@ -1,0 +1,16 @@
+diff --git a/scripts/linux/setup-toolchain.py b/scripts/linux/setup-toolchain.py
+index 2bbb6ed..48e123b 100755
+--- a/scripts/linux/setup-toolchain.py
++++ b/scripts/linux/setup-toolchain.py
+@@ -165,6 +165,11 @@ def package_commands(manager):
+     if manager == 'none':
+         return []
+     packages = COMMON_PACKAGES + PACKAGES[manager]
++    # Keep an installed zlib provider, including CachyOS's zlib-ng-compat.
++    if manager == 'pacman' and subprocess.run(
++            ['pacman', '-T', 'zlib'], stdout=subprocess.DEVNULL,
++            stderr=subprocess.DEVNULL).returncode == 0:
++        packages = [name for name in packages if name != 'zlib']
+     return {
+         'apt': [['apt-get', 'update'], ['apt-get', 'install', '-y', '--no-install-recommends', *packages]],
+         'dnf': [['dnf', 'install', '-y', *packages]],
