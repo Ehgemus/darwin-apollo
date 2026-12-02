@@ -1,0 +1,16 @@
+{
+  "logical_block_bytes": 4096,
+  "disk_blocks": 30935040,
+  "gpt_crc_valid": true,
+  "primary_backup_tables_match": true,
+  "root_related_partitions": [
+    {
+      "number": 34,
+      "name": "userdata",
+      "first_lba": 2883584,
+      "last_lba": 30935034,
+      "bytes": 114898743296
+    }
+  ],
+  "darwin_exists": false
+}

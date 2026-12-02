@@ -1,0 +1,33 @@
+{
+  "device_revision": "d8e07d07e0ed05e7a785fb0059e70d69cc78a5b1",
+  "xnu_revision": "ac9718fb1af618d5ce8678d0dc6e8a58f252216f",
+  "profile": "ios-27.0.1-24A446",
+  "result": "IOBSD matched at 0.279 s; chosen/RAMDisk parsing completes; waiting for root service; timed reset; Android reconnects after 72 s and sys.boot_completed=1",
+  "vnode_descriptor_audit": {
+    "verified": 63,
+    "added": [
+      "_vnop_searchfs_desc"
+    ],
+    "original": "0xfffffe000b890900",
+    "native_symbol_address": "0xfffffff007c56be8",
+    "relocated_native_address": "0xfffffff00b846be8",
+    "retained_imports_verified": 1,
+    "conflicting_mapping_rejected": true
+  },
+  "files": {
+    "boot_image": {
+      "bytes": 119375872,
+      "sha256": "f8099da8983c165cd4d4ef1a7152a16e7ec1930af1a89b69ac7c2a37ca735e2b"
+    },
+    "rewritten_kernel": {
+      "bytes": 95191040,
+      "sha256": "e76612f89e118feba54b7d8340a0f7f07a083b8ab3db5e2536b59490b3bef0e8"
+    },
+    "native_kernel": {
+      "bytes": 23873232,
+      "sha256": "5094075a7b2bd9d1e1cdad6552106bca83d536af9b3216ca154e7da094e5bde6"
+    }
+  },
+  "evidence_revision": "ff5f07b1f82f1f492c39fd8fffdb352896906c25",
+  "patch_chain_verified": true
+}

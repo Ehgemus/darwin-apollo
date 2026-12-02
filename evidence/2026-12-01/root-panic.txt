@@ -1,0 +1,431 @@
+[0.000] kprintf
+Darwin Kernel Version 25.5.0: Tue Dec  1 21:36:16 CST 2026; hayden:ios-obj/DEVELOPMENT_ARM64_BCM2837
+[0.000] vm_mem_bootstrap
+[0.000] pmap_steal
+pmap_startup() init/release time: 13046 microsec
+vm_page_bootstrap: 41423 free pages, 24113 wired pages
+VM bootstrap: 30 maps, 128 entries and 16 nodes available
+Enable all vm_debug options with boot-arg vm_debug=1
+[0.028] kmem
+Maximum number of VM swap files: 5
+zones                   : 0xfffffff02782f000 - 0xfffffff62782f000 (24G)
+bufferhdr               : 0xfffffff62782f000 - 0xfffffff6278ad000 (504K)
+bsd_pageable            : 0xfffffff6278ad000 - 0xfffffff62812f000 (8M)
+mb                      : 0xfffffff62812f000 - 0xfffffff62c12f000 (64M)
+compressor              : 0xfffffff62c12f000 - 0xfffffff66413e000 (896M)
+gIOKitPageableFixed     : 0xfffffff66413e000 - 0xfffffff6c413e000 (1536M)
+kmem_data_shared_range  : 0xfffffff6c413e000 - 0xfffffff86a791000 (6G)
+ipc_kernel_copy_map     : 0xfffffff86a791000 - 0xfffffff86af91000 (8M)
+zone_meta               : 0xfffffff86af91000 - 0xfffffff871056000 (96M)
+kmem_data_private_range : 0xfffffff871056000 - 0xfffffffa176a9000 (6G)
+ipc_kernel_map          : 0xfffffffa176a9000 - 0xfffffffa196a9000 (32M)
+kmem_io                 : 0xfffffffa196a9000 - 0xfffffffa596a9000 (1024M)
+kmem_ptr_range_0        : 0xfffffffa596a9000 - 0xfffffffbffcfc000 (6G)
+vm: "vm_compressor_mode" is 32
+[0.029] zalloc
+Unable to find vm tag  for btlog
+zone_init: map VM    0xfffffff02782f000:0xfffffff10de94000 (3686M, 3686M usable)
+zone_init: map RO    0xfffffff10de94000:0xfffffff15ab6b000 (1228M, 1228M usable)
+zone_init: map GEN0  0xfffffff15ab6b000:0xfffffff2411d0000 (3686M, 3686M usable)
+zone_init: map GEN1  0xfffffff2411d0000:0xfffffff327835000 (3686M, 3686M usable)
+zone_init: map GEN2  0xfffffff327835000:0xfffffff40de9b000 (3686M, 3686M usable)
+zone_init: map GEN3  0xfffffff40de9b000:0xfffffff4f4501000 (3686M, 3686M usable)
+zone_init: map DATA  0xfffffff4f4501000:0xfffffff62782f000 (4915M, 4915M usable)
+zone_init: metadata  0xfffffff86afa1000:0xfffffff870fa1000 (96M)
+zone_init: metabits  0xfffffff870fa1000:0xfffffff871046000 (660K)
+zone_init: extra     0:0 (0B)
+VM bootstrap done: 28 maps, 104 entries and 12 nodes left
+[0.060] atm_init
+[0.060] ktrace
+[0.063] percpu
+[0.063] sched
+standard timeslicing quantum is 10000 us
+standard background quantum is 2500 us
+[0.064] event
+[0.064] codesigning
+[0.064] oslog
+OSLog stream configured: stream: 8192 bytes, cache: 2112 bytes
+OSLog stream verification: 0
+Long logs support configured: size: 16384
+Log queues configured: slot count: 72, per-slot size: 32768, total size: 2359296
+Firehose configured: 16 chunks, 8 io pages
+[0.068] UBSan minimal runtime init
+[0.068] trap_telemetry_init
+[trap_telemetry] trap_telemetry_init
+[0.068] console_init
+[0.068] stackshot_init
+[0.068] mac_policy_init
+[0.068] mach_ipc
+mig_table_max_displ = 90 mach_kobj_count = 381
+[0.069] PMAP_ACTIVATE_KERNEL
+[0.069] mapping_free_prime
+[0.069] machine_init
+debug_log_init: Error!! gPanicBase is still not initialized
+[0.069] thread_machine_init_template
+[0.069] clock_init
+[0.069] thread_group_init
+[0.070] coalitions_init
+[0.071] code_signing_init
+[0.071] task_init
+[0.073] thread_init
+[0.073] restartable_init
+[0.073] workq_init
+[0.073] turnstiles_init
+[0.073] page_worker_init
+[0.073] mach_init_activity_id
+[0.073] exception_init
+[0.073] sfi_init
+[0.073] kernel_thread_create
+[0.075] load_context - done
+[0.075] idle_thread_create
+[0.075] sched_startup
+[0.075] thread_daemon_init
+[0.075] thread_call
+[0.075] thread_bind
+[0.075] mapping_adjust
+[0.075] clock_service_create
+[0.075] kdp_init
+debug_log_init: Error!! gPanicBase is still not initialized
+kdp_core zlib memory 0x7000
+Serial requested, consistent debug disabled or debug boot arg not present, configuring debugging over serial
+[0.076] sysctl
+[0.154] PE_init_iokit
+iBoot version: 
+iBoot Stage 2 version: 
+IONVRAM.cpp:start:1447 - ...
+IONVRAM.cpp:initImageFormat:1586 - NVRAM size is 8192 bytes
+IONVRAM.cpp:getNVRAMProperties:1340 - _bankSize=0x2000, _bankCount=0x1, _currentBank=0
+IONVRAMCHRPHandler.cpp:unserializeImage:487 - NVRAM : commonPartitionOffset - 0x30, commonPartitionSize - 0x800, systemPartitionOffset - 0xffffffff, systemPartitionSize - 0
+IONVRAMCHRPHandler.cpp:unserializeVariables:584 - _commonSize 0x800, _systemSize 0
+IONVRAM.cpp:handleEphDM:1373 - ephemeral-data-mode not supported
+[0.188] early_boot
+vm: creating swapout thread
+vm: creating swapfile creation thread
+vm: creating swapfile GC thread
+lockdown_mode: lockdown mode in nvram is off
+[0.190] mac_policy_initmach
+[0.226] vnguard_policy_init
+[0.226] dtrace_early_init
+[0.226] trust_cache_init
+[0.226] OSKextRemoveKextBootstrap
+[0.226] machine_lockdown
+[0.226] lockdown: entered
+[0.226] lockdown: arm_vm_prot_finalize
+[0.226] vm_finalize: entered
+[0.226] vm_finalize: free prefix
+[0.226] vm_finalize: free prefix returned
+[0.226] vm_finalize: protect PRELINKTEXT
+[0.226] prot: start
+0xfffffff00700c000
+[0.226] prot: size
+0x0000000000dd8000
+[0.226] helper: va
+0xfffffff007000000
+[0.226] helper: tte2
+0xfffffff0158ea1c0
+[0.226] helper: entry
+0x00000000c5aeb003
+[0.226] helper: ppte
+0xfffffff0158eb000
+[0.226] helper: index
+0x0000000000000040
+[0.226] helper: index
+0x0000000000000080
+[0.226] helper: index
+0x00000000000000c0
+[0.226] helper: index
+0x0000000000000100
+[0.226] helper: index
+0x0000000000000140
+[0.226] helper: index
+0x0000000000000180
+[0.226] helper: index
+0x00000000000001c0
+[0.226] block: va
+0xfffffff007200000
+[0.226] block: old entry
+0x00000000c5af0003
+[0.226] block: new entry
+0x00600000c0200681
+[0.226] block: updated
+0xfffffff007200000
+[0.226] block: va
+0xfffffff007400000
+[0.226] block: old entry
+0x00600000c0400601
+[0.226] block: new entry
+0x00600000c0400681
+[0.226] block: updated
+0xfffffff007400000
+[0.226] block: va
+0xfffffff007600000
+[0.226] block: old entry
+0x00600000c0600601
+[0.226] block: new entry
+0x00600000c0600681
+[0.227] block: updated
+0xfffffff007600000
+[0.227] block: va
+0xfffffff007800000
+[0.227] block: old entry
+0x00600000c0800601
+[0.227] block: new entry
+0x00600000c0800681
+[0.227] block: updated
+0xfffffff007800000
+[0.227] block: va
+0xfffffff007a00000
+[0.227] block: old entry
+0x00600000c0a00601
+[0.227] block: new entry
+0x00600000c0a00681
+[0.227] block: updated
+0xfffffff007a00000
+[0.227] helper: va
+0xfffffff007c00000
+[0.227] helper: tte2
+0xfffffff0158ea1f0
+[0.227] helper: entry
+0x00000000c5aec003
+[0.227] helper: ppte
+0xfffffff0158ec000
+[0.227] helper: index
+0x0000000000000000
+[0.227] helper: index
+0x0000000000000040
+[0.227] helper: index
+0x0000000000000080
+[0.227] helper: index
+0x00000000000000c0
+[0.227] helper: index
+0x0000000000000100
+[0.227] helper: index
+0x0000000000000140
+[0.227] helper: index
+0x0000000000000180
+[0.227] helper: index
+0x00000000000001c0
+[0.227] prot: helpers complete
+0xfffffff00700c000
+[0.227] vm_finalize: protect PRELINKTEXT returned
+[0.227] vm_finalize: protect PLKDATACONST
+[0.227] prot: start
+0xfffffff007f08000
+[0.227] prot: size
+0x00000000005ac000
+[0.227] helper: va
+0xfffffff007e00000
+[0.227] helper: tte2
+0xfffffff0158ea1f8
+[0.227] helper: entry
+0x00000000c5aed003
+[0.227] helper: ppte
+0xfffffff0158ed000
+[0.227] helper: index
+0x0000000000000140
+[0.227] helper: index
+0x0000000000000180
+[0.227] helper: index
+0x00000000000001c0
+[0.227] block: va
+0xfffffff008000000
+[0.227] block: old entry
+0x00600000c1000601
+[0.227] block: new entry
+0x00600000c1000681
+[0.227] block: updated
+0xfffffff008000000
+[0.227] block: va
+0xfffffff008200000
+[0.227] block: old entry
+0x00600000c1200601
+[0.227] block: new entry
+0x00600000c1200681
+[0.227] block: updated
+0xfffffff008200000
+[0.227] helper: va
+0xfffffff008400000
+[0.227] helper: tte2
+0xfffffff0158ea210
+[0.227] helper: entry
+0x00000000c5aee003
+[0.227] helper: ppte
+0xfffffff0158ee000
+[0.227] helper: index
+0x0000000000000000
+[0.227] helper: index
+0x0000000000000040
+[0.227] helper: index
+0x0000000000000080
+[0.227] prot: helpers complete
+0xfffffff007f08000
+[0.228] vm_finalize: protect PLKDATACONST returned
+[0.228] vm_finalize: allocate boot CPU stack
+[0.228] vm_finalize: allocate boot CPU stack returned
+[0.228] vm_finalize: replace boot stack
+[0.228] vm_finalize: replace boot stack returned
+[0.228] vm_finalize: free BOOTDATA
+[0.228] vm_finalize: free BOOTDATA returned
+[0.228] vm_finalize: protect DATACONST
+[0.228] prot: start
+0xfffffff007de4000
+[0.228] prot: size
+0x0000000000120000
+[0.228] helper: va
+0xfffffff007c00000
+[0.228] helper: tte2
+0xfffffff0158ea1f0
+[0.228] helper: entry
+0x00000000c5aec003
+[0.228] helper: ppte
+0xfffffff0158ec000
+[0.228] helper: va
+0xfffffff007e00000
+[0.228] helper: tte2
+0xfffffff0158ea1f8
+[0.228] helper: entry
+0x00000000c5aed003
+[0.228] helper: ppte
+0xfffffff0158ed000
+[0.228] helper: index
+0x0000000000000000
+[0.228] helper: index
+0x0000000000000040
+[0.228] helper: index
+0x0000000000000080
+[0.228] helper: index
+0x00000000000000c0
+[0.228] helper: index
+0x0000000000000100
+[0.228] prot: helpers complete
+0xfffffff007de4000
+[0.228] vm_finalize: protect DATACONST returned
+[0.228] vm_finalize: flush TLB
+[0.228] vm_finalize: flush TLB returned
+[0.228] lockdown: arm_vm_prot_finalize returned
+[0.228] lockdown: deferred pages released
+[0.228] lockdown: completed
+[0.228] kernel_do_post - done
+[0.228] PE_lockdown_iokit
+[0.239] bsd_init enter
+[0.239] bsd_init: calling kauth_init
+[0.239] bsd_init: calling process_name
+[0.239] bsd_init: calling get_bsdthread_info
+[0.240] bsd_init: calling chgproccnt
+[0.240] bsd_init: calling kmem_suballoc
+[0.240] bsd_init: calling bsd_bufferinit
+[0.241] bsd_init: calling IOKitInitializeTime
+[0.241] bsd_init: calling vfsinit
+[0.242] bsd_init: calling proc_uuid_policy_init()
+[0.242] bsd_init: calling mbinit
+[0.242] bsd_init: calling knote_init
+[0.242] bsd_init: calling eventhandler_init
+[0.243] bsd_init: calling aio_init
+[0.243] bsd_init: calling pshm_cache_init
+[0.243] bsd_init: calling psem_cache_init
+[0.243] bsd_init: calling nwk_wq_init
+[0.243] bsd_init: calling dlil_init
+[0.254] bsd_init: calling socketinit
+[0.254] bsd_init: calling domaininit
+[0.255] bsd_init: calling skywalk_init
+[0.257] bsd_init: calling memorystatus_freeze_init
+[0.257] bsd_init: calling memorystatus_init
+[0.258] bsd_init: calling sysctl_mib_init
+[0.258] bsd_init: calling bsd_autoconf
+[0.265] bsd_init: calling loopattach
+[0.266] bsd_init: calling ether_family_init
+[0.266] bsd_init: calling net_init_run
+[0.267] bsd_init: calling inittodr
+[0.267] bsd_init: calling setconf
+[0.267] root: setconf entered
+[0.267] root: IOFindBSDRoot entered
+[0.267] root: service tree before IOBSD wait
+[0.267] D52gAP
+[0.267] IOPlatformExpertDevice
+[0.267] options
+[0.267] IODTNVRAM
+[0.267] IODTNVRAMDiags
+[0.267] IODTNVRAMDiags
+[0.267] IODTNVRAMPlatformNotifier
+[0.267] IODTNVRAMPlatformNotifier
+[0.267] options-common
+[0.267] IODTNVRAMVariables
+[0.267] ArmDTPlatform
+[0.267] ArmDTPlatform
+[0.267] IOSystemStateNotification
+[0.267] IOSystemStateNotification
+[0.267] IOPMrootDomain
+[0.267] IOPMrootDomain
+[0.267] IORootParent
+[0.267] IORootParent
+[0.267] cpu0
+[0.267] IOPlatformDevice
+[0.267] ArmCpu
+[0.267] ArmCpu
+[0.267] cpu1
+[0.267] IOPlatformDevice
+[0.267] AppleARMCPU
+[0.267] AppleARMCPU
+[0.267] cpu2
+[0.267] IOPlatformDevice
+[0.267] AppleARMCPU
+[0.267] AppleARMCPU
+[0.267] cpu3
+[0.267] IOPlatformDevice
+[0.267] AppleARMCPU
+[0.267] AppleARMCPU
+[0.267] cpu4
+[0.267] IOPlatformDevice
+[0.267] AppleARMCPU
+[0.267] AppleARMCPU
+[0.267] cpu5
+[0.267] IOPlatformDevice
+[0.267] AppleARMCPU
+[0.267] AppleARMCPU
+[0.267] cpu6
+[0.267] IOPlatformDevice
+[0.267] AppleARMCPU
+[0.267] AppleARMCPU
+[0.267] cpu7
+[0.267] IOPlatformDevice
+[0.267] AppleARMCPU
+[0.267] AppleARMCPU
+[0.267] chosen
+[0.267] IOPlatformDevice
+[0.267] cpus
+[0.267] IOPlatformDevice
+[0.268] psci
+[0.268] IOPlatformDevice
+[0.268] arm-io
+[0.268] IOPlatformDevice
+[0.268] defaults
+[0.268] IOPlatformDevice
+[0.268] AppleImage4
+[0.268] AppleImage4
+[0.268] product
+[0.268] IOPlatformDevice
+[0.268] options
+[0.268] IOPlatformDevice
+[0.268] intc
+[0.268] IOPlatformDevice
+[0.268] IOResources
+[0.268] IOResources
+[0.268] CoreAnalyticsHub
+[0.268] CoreAnalyticsHub
+[0.268] IOReportHub
+[0.268] IOReportHub
+[0.268] IOUserResources
+[0.268] IOUserResources
+[0.268] IOService
+[0.268] IOService
+[0.268] root: chosen root-matching
+[0.268] <dict ID="0"><key>IOProviderClass</key><string ID="1">IOMedia</string><key>IOPropertyMatch</key><dict ID="2"><key>UUID</key><string ID="3">2F8E6EED-68D5-4261-B8A3-12571BAA2DD4</string></dict></dict>
+[0.268] root: service tree printed
+[0.268] root: waiting for IOBSD matched
+[0.278] root: panic entered
+[0.278] Kernel data abort. at pc 0xfffffff00afade60, lr 0xfffffff00afaddc4 (saved state: 0xfffffffa597b4770)
+	  x0:  0xfffffff327668800 x1:  0x0000000000000bd0  x2:  0xfffffff327668800  x3:  0x0000000000000004
+	  x4:  0x000000000001d4c0 x5:  0x0000000000000000  x6:  0xfffffffa597b4674  x7:  0x0000000000000009
+	  x8:  0x0000000001010144 x9:  0xfffffff00afa4230  x10: 0xfffffff00b890900  x11: 0x0000000000000000
+	  x12: 0x0000000000000001 x13: 0x000000000000000c  x14: 0x0000000000000003  x15: 0x0000000000000060
+	  x16
