@@ -19,7 +19,7 @@ The SM8250 Cortex-A77/A55 cores lack pointer authentication. The upstream approa
 | Userspace | Shared-cache mappings await pager integration, user-text pager and emulator await device execution |
 | Diagnostics | Kernel console recovered through Android ramoops after a RAM boot and reset |
 
-These are the upstream authors' recorded results. Our own host build and handset runs are pending. The detailed record contains older iOS 16.5 entries alongside newer findings. Cross-check its next-action fields against the current profile and source before using them. See the [full record](https://github.com/Pistachio-Project/UniXNU-apollo/blob/9a3b8b7b53b0fa8d859e40ccd92297f3fadc5b76/porting.toml).
+These are the upstream authors' recorded results. Our 2026-12-01 host build and 6 GiB handset run reproduce the machine_lockdown checkpoint. See our [session record](session-2026-12-01.md) for revisions, image hashes, and observations. The detailed record contains older iOS 16.5 entries alongside newer findings. Cross-check its next-action fields against the current profile and source before using them. See the [full record](https://github.com/Pistachio-Project/UniXNU-apollo/blob/9a3b8b7b53b0fa8d859e40ccd92297f3fadc5b76/porting.toml).
 
 ## Supporting references
 
