@@ -11,9 +11,9 @@ Selected baseline is the upstream `ios-27.0.1-24A446` profile at device commit `
 | XNU revision | ac9718fb1af618d5ce8678d0dc6e8a58f252216f |
 | SM8250 common | 1f4c73454d989c113cb4c964b9091884299b8125 |
 | CPU compatibility | arm64e build with PAC rewrite and runtime patches |
-| Exact UniXNU, UEFI, and toolchain revisions | Pending compatibility verification |
-| Our host build and device evidence | Pending |
+| Exact UniXNU, UEFI, and toolchain revisions | Recorded in the [2026-12-01 session](../../docs/session-2026-12-01.md) |
+| Our host build and device evidence | Kernel and firmware build; 6 GiB handset reaches machine_lockdown |
 
-The profile uses XNU 12377 with compatibility patches for newer userspace. Its prelink settings include `--allow-missing` and a merged naming map. Review the missing/stubbed references when reproducing the build. The upstream source also contains fixed storage geometry and an 8 GiB memory assumption that require checking against our handset. See the [board](https://github.com/Pistachio-Project/UniXNU-apollo/blob/9a3b8b7b53b0fa8d859e40ccd92297f3fadc5b76/board.toml) and [porting record](https://github.com/Pistachio-Project/UniXNU-apollo/blob/9a3b8b7b53b0fa8d859e40ccd92297f3fadc5b76/porting.toml).
+The profile uses XNU 12377 with compatibility patches for newer userspace. Its prelink settings include `--allow-missing` and a merged naming map. Review the missing/stubbed references when reproducing the build. Our [6 GiB device patch](../../patches/device/apollo-6gb.patch) adapts the upstream memory assumption using handset measurements. The fixed storage geometry still requires checking against our handset. See the [board](https://github.com/Pistachio-Project/UniXNU-apollo/blob/9a3b8b7b53b0fa8d859e40ccd92297f3fadc5b76/board.toml) and [porting record](https://github.com/Pistachio-Project/UniXNU-apollo/blob/9a3b8b7b53b0fa8d859e40ccd92297f3fadc5b76/porting.toml).
 
 Record the compiler and linker versions, repository commits, input SHA-256 values, output hashes, and results for each build.
