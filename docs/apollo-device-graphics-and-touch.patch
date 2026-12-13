@@ -1,0 +1,2487 @@
+diff --git a/package/display/Startup.cpp b/package/display/Startup.cpp
+index 3460d98..95fef89 100644
+--- a/package/display/Startup.cpp
++++ b/package/display/Startup.cpp
+@@ -1,8 +1,9 @@
+ // SPDX-License-Identifier: BSD-2-Clause-Patent
+-// Apollo GOP integration, xnu-12377.121.6. CPU presentation only.
++// Apollo GOP integration, xnu-12377.121.6. CPU and GPU handoff presentation.
+ #include <IOKit/IOService.h>
+ #include <IOKit/IODeviceMemory.h>
+ #include <IOKit/IODeviceTreeSupport.h>
++#include <IOKit/IOMemoryDescriptor.h>
+ #include <libkern/c++/OSArray.h>
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOUserClient.h>
+@@ -10,25 +11,212 @@
+ #include <libkern/c++/OSSymbol.h>
+ #include <libkern/OSKextLib.h>
+ #include <pexpert/pexpert.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
+ #include <mach/kmod.h>
+ #include <sys/proc.h>
+ extern "C" kmod_info_t g_kernel_kmod_info;
+ extern "C" void bootlog_stage(const char *);
++extern "C" void proc_name(int, char *, int);
++extern "C" void (*sheng_user_exit_hook)(int, int, uint32_t, uint64_t, const char *, const char *) __attribute__((weak_import));
++extern "C" void (*sheng_user_fault_hook)(int, const int64_t *, unsigned) __attribute__((weak_import));
++extern "C" uint64_t sheng_sb_wait_tid __attribute__((weak_import));
++extern "C" void (*sheng_sb_wait_hook)(unsigned, uint64_t, unsigned, int, uint32_t) __attribute__((weak_import));
++extern "C" volatile uint32_t armcpu_smp_requested __attribute__((weak_import));
++extern "C" volatile uint32_t armcpu_smp_running __attribute__((weak_import));
++extern "C" volatile uint32_t armcpu_smp_conduit __attribute__((weak_import));
++extern "C" volatile uint32_t armcpu_smp_step[8] __attribute__((weak_import));
++extern "C" volatile uint32_t armcpu_smp_fail[8] __attribute__((weak_import));
++extern "C" volatile int32_t armcpu_smp_psci_rc[8] __attribute__((weak_import));
++extern "C" unsigned armcpu_stats_row(unsigned, char *, unsigned) __attribute__((weak_import));
+ extern "C" void apollo_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
+ extern "C" IOService *native_legacy_display_allocate(void);
+-static IOService *pending, *activeDisplay, *activeNub;
++extern "C" void native_gop_presenter_static_init(void) __asm__("__GLOBAL__sub_I_NativeGOPPresenter.cpp");
++extern "C" IOService *native_gop_presenter_create(void);
++extern "C" bool native_gop_gpu_offer(IOService *, void *display, IOMemoryDescriptor *, uint64_t stride, uint32_t width, uint32_t height, uint32_t format);
++extern "C" void native_gop_presenter_set_source(IOService *presenter, IOService *nub);
++extern "C" IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);
++extern "C" uint64_t native_legacy_surface_width(OSObject *), native_legacy_surface_height(OSObject *);
++extern "C" uint64_t native_legacy_surface_stride(OSObject *), native_legacy_surface_allocation(OSObject *);
++extern "C" uint32_t native_legacy_surface_format(OSObject *), native_legacy_surface_planes(OSObject *);
++extern "C" volatile uint32_t native_legacy_formats[10];
++extern "C" volatile uint64_t native_legacy_center_half[2];
++extern "C" volatile uint32_t native_legacy_swapstat[16];
++extern "C" volatile uint64_t native_gop_gpu_offers;
++static IOService *pending, *activeDisplay, *activeNub, *gpuHandoffPresenter;
++static IORegistryEntry *unitScaleChosen;
++static bool unitScaleAdded, unitRotationAdded;
+ static bool mapped;
+-static unsigned frames, validations, clients;
++static vm_address_t gopVaddr;
++static uint64_t gopStride;
++static uint32_t gopWidth, gopHeight;
++static unsigned frames, validations, clients, gpuFallbacks;
++static uint64_t lastGpuOffers;
+ static void stage(const char *name, int result) {
+     char line[160];snprintf(line,sizeof(line),"Apollo display: %s result=%d",name,result);bootlog_stage(line);
+ }
++static void smpDiagThread(void *, wait_result_t) {
++    const unsigned delays[] = {2000, 8000, 20000};
++    for (unsigned round = 0; round < 3; ++round) {
++        IOSleep(delays[round]);
++        char line[224];
++        if (&armcpu_smp_running) {
++            snprintf(line, sizeof(line),
++                "Apollo SMP[%u]: req=%u run=%u cond=%u step=%u,%u,%u,%u,%u,%u,%u,%u fail=%u,%u,%u,%u,%u,%u,%u,%u psci=%d,%d,%d,%d,%d,%d,%d,%d",
++                round,
++                &armcpu_smp_requested ? armcpu_smp_requested : 0u,
++                armcpu_smp_running,
++                &armcpu_smp_conduit ? armcpu_smp_conduit : 0u,
++                armcpu_smp_step[0], armcpu_smp_step[1], armcpu_smp_step[2], armcpu_smp_step[3],
++                armcpu_smp_step[4], armcpu_smp_step[5], armcpu_smp_step[6], armcpu_smp_step[7],
++                armcpu_smp_fail[0], armcpu_smp_fail[1], armcpu_smp_fail[2], armcpu_smp_fail[3],
++                armcpu_smp_fail[4], armcpu_smp_fail[5], armcpu_smp_fail[6], armcpu_smp_fail[7],
++                armcpu_smp_psci_rc[0], armcpu_smp_psci_rc[1], armcpu_smp_psci_rc[2], armcpu_smp_psci_rc[3],
++                armcpu_smp_psci_rc[4], armcpu_smp_psci_rc[5], armcpu_smp_psci_rc[6], armcpu_smp_psci_rc[7]);
++            bootlog_stage(line);
++        }
++        if (&armcpu_stats_row) {
++            for (unsigned r = 0; r < 24; ++r) {
++                char row[224] = {};
++                if (!armcpu_stats_row(r, row, sizeof(row))) break;
++                bootlog_stage(row);
++            }
++        }
++    }
++    thread_terminate(current_thread());
++}
++static struct {
++    volatile uint64_t tid, start;
++    volatile uint32_t seq, phase, kind, msgid;
++    volatile int32_t peer;
++} sbPending;
++static bool uiKeyDaemon(const char *name) {
++    return name && (!strcmp(name, "SpringBoard") || !strcmp(name, "backboardd") ||
++        !strcmp(name, "lsd") || !strcmp(name, "securityd") ||
++        !strcmp(name, "mobileactivationd") || !strcmp(name, "lockdownd") ||
++        !strcmp(name, "PurpleBuddy") || !strcmp(name, "PosterBoard"));
++}
++static void uiUserExit(int pid, int rv, uint32_t ns, uint64_t code, const char *name, const char *desc) {
++    static unsigned count, keyCount;
++    const bool key = uiKeyDaemon(name);
++    if (key) {
++        if (__atomic_fetch_add(&keyCount, 1u, __ATOMIC_RELAXED) >= 64u) return;
++    } else if (__atomic_fetch_add(&count, 1u, __ATOMIC_RELAXED) >= 48u) {
++        return;
++    }
++    char d[97] = {};
++    if (desc && desc[0]) {
++        for (unsigned i = 0; i < 96u && desc[i]; ++i) {
++            const unsigned char c = static_cast<unsigned char>(desc[i]);
++            d[i] = (c >= 32u && c <= 126u) ? char(c) : ' ';
++        }
++    } else {
++        strlcpy(d, "<none>", sizeof(d));
++    }
++    char line[224];
++    snprintf(line, sizeof(line), "Apollo proc exit: %.20s[%d] rv=0x%x reason=%u/0x%llx desc=%.96s",
++        name ? name : "?", pid, unsigned(rv), ns, (unsigned long long)code, d);
++    bootlog_stage(line);
++}
++static void uiUserFault(int exception, const int64_t *codes, unsigned count) {
++    static unsigned seen, keySeen;
++    char name[20] = {};
++    proc_selfname(name, sizeof(name));
++    if (uiKeyDaemon(name)) {
++        if (__atomic_fetch_add(&keySeen, 1u, __ATOMIC_RELAXED) >= 64u) return;
++    } else if (__atomic_fetch_add(&seen, 1u, __ATOMIC_RELAXED) >= 32u) {
++        return;
++    }
++    char line[192];
++    snprintf(line, sizeof(line), "Apollo proc fault: %.20s[%d] exc=%d c0=0x%llx c1=0x%llx",
++        name, proc_selfpid(), exception,
++        count > 0u ? (unsigned long long)codes[0] : 0ULL,
++        count > 1u ? (unsigned long long)codes[1] : 0ULL);
++    bootlog_stage(line);
++}
++static void uiSbWaitHook(unsigned phase, uint64_t tid, unsigned kind, int peer, uint32_t value) {
++    const uint64_t now = mach_absolute_time();
++    if (phase == 1u) {
++        __atomic_store_n(&sbPending.start, now, __ATOMIC_RELAXED);
++        __atomic_store_n(&sbPending.kind, kind, __ATOMIC_RELAXED);
++        __atomic_store_n(&sbPending.peer, peer, __ATOMIC_RELAXED);
++        __atomic_store_n(&sbPending.msgid, value, __ATOMIC_RELAXED);
++        __atomic_store_n(&sbPending.phase, phase, __ATOMIC_RELAXED);
++        __atomic_fetch_add(&sbPending.seq, 1u, __ATOMIC_RELAXED);
++        __atomic_store_n(&sbPending.tid, tid, __ATOMIC_RELEASE);
++    } else if (phase == 2u && __atomic_load_n(&sbPending.tid, __ATOMIC_ACQUIRE) == tid) {
++        __atomic_store_n(&sbPending.phase, phase, __ATOMIC_RELEASE);
++    } else if (phase == 3u && __atomic_load_n(&sbPending.tid, __ATOMIC_ACQUIRE) == tid) {
++        const uint64_t start = sbPending.start;
++        const int32_t dest = sbPending.peer;
++        const uint32_t k = sbPending.kind, msgid = sbPending.msgid;
++        __atomic_store_n(&sbPending.tid, 0ULL, __ATOMIC_RELEASE);
++        uint64_t ns = 0;
++        if (now > start) absolutetime_to_nanoseconds(now - start, &ns);
++        if (ns >= UINT64_C(250000000)) {
++            static unsigned doneCount;
++            if (__atomic_fetch_add(&doneCount, 1u, __ATOMIC_RELAXED) < 48u) {
++                char pName[20] = {};
++                if (dest > 0) proc_name(dest, pName, sizeof(pName));
++                else strlcpy(pName, dest == 0 ? "kernel" : "-", sizeof(pName));
++                char line[192];
++                snprintf(line, sizeof(line), "Apollo SB wait done: peer=%d(%.20s) kind=%u msgid=0x%x ms=%llu mr=0x%x",
++                    dest, pName, k, msgid, (unsigned long long)(ns / 1000000ULL), value);
++                bootlog_stage(line);
++            }
++        }
++    }
++}
++static void uiWatchThread(void *, wait_result_t) {
++    uint32_t lastSeq = 0, repeats = 0;
++    for (;;) {
++        IOSleep(15000);
++        const uint64_t tid = __atomic_load_n(&sbPending.tid, __ATOMIC_ACQUIRE);
++        if (!tid) continue;
++        const uint64_t start = __atomic_load_n(&sbPending.start, __ATOMIC_ACQUIRE);
++        const uint32_t seq = __atomic_load_n(&sbPending.seq, __ATOMIC_ACQUIRE);
++        const uint32_t phase = __atomic_load_n(&sbPending.phase, __ATOMIC_RELAXED);
++        const uint32_t kind = __atomic_load_n(&sbPending.kind, __ATOMIC_RELAXED);
++        const uint32_t msgid = __atomic_load_n(&sbPending.msgid, __ATOMIC_RELAXED);
++        const int32_t dest = __atomic_load_n(&sbPending.peer, __ATOMIC_RELAXED);
++        const uint64_t now = mach_absolute_time();
++        uint64_t ns = 0;
++        if (now > start) absolutetime_to_nanoseconds(now - start, &ns);
++        if (ns < UINT64_C(10000000000)) continue;
++        if (seq == lastSeq && ++repeats > 4u) continue;
++        if (seq != lastSeq) { lastSeq = seq; repeats = 1u; }
++        char pName[20] = {};
++        if (dest > 0) proc_name(dest, pName, sizeof(pName));
++        else strlcpy(pName, dest == 0 ? "kernel" : "-", sizeof(pName));
++        char line[192];
++        snprintf(line, sizeof(line), "Apollo SB STILL WAITING: peer=%d(%.20s) phase=%u kind=%u msgid=0x%x sec=%llu",
++            dest, pName, phase, kind, msgid, (unsigned long long)(ns / 1000000000ULL));
++        bootlog_stage(line);
++    }
++}
++static void finishUnitScalePolicy(bool keep) {
++    if(unitScaleChosen && !keep) {
++        if(unitScaleAdded)unitScaleChosen->removeProperty("display-scale");
++        if(unitRotationAdded)unitScaleChosen->removeProperty("display-rotation");
++    }
++    OSSafeReleaseNULL(unitScaleChosen);unitScaleAdded=false;unitRotationAdded=false;
++}
++static bool publishOrMatchWord(IORegistryEntry *entry, const char *key, uint32_t value, bool &added) {
++    OSObject *previous=entry->getProperty(key);
++    if(previous) {
++        OSData *data=OSDynamicCast(OSData,previous);uint32_t word=0;
++        if(!data || data->getLength()!=sizeof(word))return false;
++        memcpy(&word,data->getBytesNoCopy(),sizeof(word));return word==value;
++    }
++    OSData *data=OSData::withBytes(&value,sizeof(value));
++    bool result=data && entry->setProperty(key,data);OSSafeReleaseNULL(data);added=result;return result;
++}
+ extern "C" void native_legacy_display_probe(void) {
+     static bool attempted;
+     if (__atomic_exchange_n(&attempted,true,__ATOMIC_ACQ_REL)) return;
+-    unsigned direct=0,gpu=0;
++    unsigned direct=0;
+     PE_parse_boot_argn("dpu-scanout",&direct,sizeof(direct));
+-    PE_parse_boot_argn("fb-gpu",&gpu,sizeof(gpu));
+-    if(direct || gpu){stage("unsupported direct/GPU mode",-1);return;}
++    if(direct){stage("unsupported direct mode",-1);return;}
+     PE_Video video={};
+     if(PE_current_console(&video) || !video.v_baseAddr || !video.v_width || !video.v_height ||
+         video.v_depth!=32 || video.v_rotate || video.v_width>16384 || video.v_height>16384 ||
+@@ -41,7 +229,7 @@ extern "C" void native_legacy_display_probe(void) {
+     if(!base){stage("original family class absent",-1);return;}
+     void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+     if(!handle){stage("class registration unavailable",-1);return;}
+-    apollo_display_static_init();OSReturn status=OSMetaClass::postModLoad(handle);
++    apollo_display_static_init();native_gop_presenter_static_init();OSReturn status=OSMetaClass::postModLoad(handle);
+     stage("class registration",status);if(status)return;
+     IOService *display=native_legacy_display_allocate();
+     if(!display){stage("allocation refused",-1);return;}
+@@ -51,7 +239,11 @@ extern "C" void native_legacy_display_probe(void) {
+     if(initialized && phase==4){pending=display;return;}
+     display->release();stage("registration-only test complete",0);
+ }
++extern "C" void native_adreno_publish_metal(void) __attribute__((weak_import));
++extern "C" void apollo_touch_board_probe(void);
+ extern "C" void native_legacy_display_late_probe(void) {
++    apollo_touch_board_probe();
++    if(native_adreno_publish_metal)native_adreno_publish_metal();
+     if(activeDisplay || activeNub)return;
+     IOService *display=pending;if(!display)return;pending=nullptr;
+     OSReturn status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
+@@ -84,7 +276,40 @@ extern "C" void native_legacy_display_late_probe(void) {
+     }
+     stage("display start",displayStarted);
+     if(ranges)ranges->release();if(memory)memory->release();
+-    if(displayStarted){activeDisplay=display;activeNub=nub;if(dt)dt->release();stage("published GOP display",0);return;}
++    if(displayStarted){
++        activeDisplay=display;activeNub=nub;
++        unsigned gpu=0;PE_parse_boot_argn("fb-gpu",&gpu,sizeof(gpu));
++        if(gpu==1) {
++            IOService *handoff=native_gop_presenter_create();
++            bool handoffAttached=false;
++            if(handoff && parent)native_gop_presenter_set_source(handoff,nub);
++            if(handoff && parent && handoff->init() && (handoffAttached=handoff->attach(parent)) && handoff->start(parent)) {
++                gpuHandoffPresenter=handoff;
++                stage("published GOP handoff presenter",0);
++            } else {
++                if(handoffAttached)handoff->detach(parent);
++                OSSafeReleaseNULL(handoff);
++                stage("GOP handoff presenter failed",-1);
++            }
++        }
++        finishUnitScalePolicy(true);
++        unsigned armDiag=0;
++        if(PE_parse_boot_argn("armcpu-diagnostics",&armDiag,sizeof(armDiag)) && armDiag==1){
++            thread_t th=nullptr;
++            if(kernel_thread_start(smpDiagThread,nullptr,&th)==KERN_SUCCESS)thread_deallocate(th);
++        }
++        unsigned uiTrace=0;
++        if(PE_parse_boot_argn("apollo-ui-trace",&uiTrace,sizeof(uiTrace)) && uiTrace==1){
++            if(&sheng_user_exit_hook)sheng_user_exit_hook=uiUserExit;
++            if(&sheng_user_fault_hook)sheng_user_fault_hook=uiUserFault;
++            if(&sheng_sb_wait_hook)sheng_sb_wait_hook=uiSbWaitHook;
++            thread_t uth=nullptr;
++            if(kernel_thread_start(uiWatchThread,nullptr,&uth)==KERN_SUCCESS)thread_deallocate(uth);
++            stage("enabled UI wait/exit trace",0);
++        }
++        if(dt)dt->release();stage("published GOP display",0);return;
++    }
++    finishUnitScalePolicy(false);
+     mapped=false;
+     if(displayAttached)display->detach(nub);
+     if(dtAttached)nub->detachFromParent(dt,gIODTPlane);
+@@ -101,6 +326,7 @@ extern "C" bool native_legacy_gop_mapping_observed(IOService *,IOMemoryMap *map,
+        v.v_rowBytes<uint64_t(width)*4 || v.v_rowBytes>UINT64_MAX/height || v.v_depth!=32 || v.v_rotate ||
+        map->getLength()!=v.v_rowBytes*v.v_height || !map->getVirtualAddress())return false;
+     mapped=true;PE_initialize_console(nullptr,kPEDisableScreen);
++    gopVaddr=map->getVirtualAddress();gopStride=v.v_rowBytes;gopWidth=width;gopHeight=height;
+     char line[160];snprintf(line,sizeof(line),"Apollo display: mapped GOP %ux%u stride=%lu bytes=%llu",width,height,
+         (unsigned long)v.v_rowBytes,(unsigned long long)map->getLength());bootlog_stage(line);
+     unsigned pattern=0;PE_parse_boot_argn("apollo-display-pattern",&pattern,sizeof(pattern));
+@@ -112,6 +338,19 @@ extern "C" bool native_legacy_gop_mapping_observed(IOService *,IOMemoryMap *map,
+         }
+         __asm__ volatile("dsb sy":::"memory");stage("diagnostic RGB bars stored",0);
+     }
++    unsigned scale=0;PE_parse_boot_argn("offline-legacy-unit-scale",&scale,sizeof(scale));
++    if(scale) {
++        unsigned phase=0;PE_parse_boot_argn("offline-legacy-phase",&phase,sizeof(phase));
++        if(scale<1 || scale>3 || phase!=4 || unitScaleChosen) {
++            stage("unit scale policy refused",-1);return false;
++        }
++        unitScaleChosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);
++        if(!unitScaleChosen || !publishOrMatchWord(unitScaleChosen,"display-scale",scale,unitScaleAdded) ||
++           !publishOrMatchWord(unitScaleChosen,"display-rotation",v.v_rotate,unitRotationAdded)) {
++            finishUnitScalePolicy(false);stage("unit scale publish failed",-1);return false;
++        }
++        stage("published chosen display-scale",int(scale));
++    }
+     return true;
+ }
+ extern "C" bool native_legacy_prepare_scanout(void){return mapped;}
+@@ -125,21 +364,79 @@ extern "C" void native_legacy_client_enter(task_t,uint32_t type){
+ }
+ extern "C" void native_legacy_client_observed(IOReturn result,IOUserClient *){if(clients<17)stage("user client creation",result);}
+ extern "C" void native_legacy_pm_observed(unsigned stageID,IOReturn result,unsigned long){if(stageID<5)stage("logical PM callback",result);}
+-extern "C" void native_legacy_swap_validation_observed(bool ok,unsigned reason,const void *,const void *){if(validations++<16)stage(ok?"swap accepted":"swap refused",reason);}
+-extern "C" void native_legacy_transfer_observed(IOReturn result,const void *,uint64_t){if(frames++<16)stage("CPU presentation",result);}
++extern "C" void native_legacy_swap_validation_observed(bool ok,unsigned reason,const void *,const void *surface){
++    if(validations++<16){
++        stage(ok?"swap accepted":"swap refused",reason);
++        if(surface){
++            OSObject *obj=const_cast<OSObject *>(reinterpret_cast<const OSObject *>(surface));
++            const uint64_t w=native_legacy_surface_width(obj),h=native_legacy_surface_height(obj);
++            const uint64_t stride=native_legacy_surface_stride(obj),alloc=native_legacy_surface_allocation(obj);
++            const uint32_t fmt=native_legacy_surface_format(obj),planes=native_legacy_surface_planes(obj);
++            IOMemoryDescriptor *desc=native_legacy_surface_descriptor(obj);
++            uint32_t px[4]={};
++            if(desc && stride && h && (h/2)*stride+16<=desc->getLength() && desc->prepare()==kIOReturnSuccess){
++                desc->readBytes((h/2)*stride,px,sizeof(px));
++                desc->complete();
++            }
++            char line[192];
++            snprintf(line,sizeof(line),
++                "Apollo display: surface %llux%llu fmt=0x%08x planes=%u stride=%llu alloc=%llu desc=%llu mid=%08x/%08x/%08x/%08x",
++                (unsigned long long)w,(unsigned long long)h,fmt,planes,(unsigned long long)stride,
++                (unsigned long long)alloc,(unsigned long long)(desc?desc->getLength():0),
++                px[0],px[1],px[2],px[3]);
++            bootlog_stage(line);
++        }
++    }
++}
++extern "C" void native_legacy_transfer_observed(IOReturn result,const void *,uint64_t){
++    if(frames++<16){
++        const uint64_t offers=native_gop_gpu_offers;
++        const bool usedGpu=(offers!=lastGpuOffers);
++        lastGpuOffers=offers;
++        stage(usedGpu?"GPU handoff presentation":"CPU copy presentation",result);
++        char line[192];
++        uint32_t gpx[4]={};
++        if(gopVaddr && gopHeight && gopStride>=16){
++            volatile uint32_t *row=reinterpret_cast<volatile uint32_t *>(gopVaddr+(gopHeight/2)*gopStride);
++            for(unsigned i=0;i<4;++i)gpx[i]=row[i];
++        }
++        snprintf(line,sizeof(line),
++            "Apollo display: fmts=%u/%u/%u/bad=%u:%x cpu=%u/%u chalf=0x%llx(%llu) gop_mid=%08x/%08x/%08x/%08x stats=v%u/k%u/c%u/r%u",
++            native_legacy_formats[0],native_legacy_formats[1],native_legacy_formats[2],
++            native_legacy_formats[3],native_legacy_formats[4],native_legacy_formats[8],native_legacy_formats[9],
++            (unsigned long long)native_legacy_center_half[0],(unsigned long long)native_legacy_center_half[1],
++            gpx[0],gpx[1],gpx[2],gpx[3],
++            native_legacy_swapstat[0],native_legacy_swapstat[1],native_legacy_swapstat[7],native_legacy_swapstat[11]);
++        bootlog_stage(line);
++    }
++}
+ extern "C" void native_legacy_copy_timing_observed(uint64_t,uint64_t){}
+ extern "C" void native_legacy_frame_observed(unsigned,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t){}
+ extern "C" void native_legacy_frame_colors_observed(const uint32_t *,const uint64_t *,uint64_t){}
+ extern "C" void native_legacy_surface_rejected(uint64_t,uint64_t,uint32_t,uint32_t,uint64_t,uint64_t,uint64_t){stage("surface format/geometry refused",-1);}
+ extern "C" void native_legacy_retirement_observed(IOService *){}
+ extern "C" void native_legacy_swap_stage(unsigned){}
+-extern "C" void native_legacy_vsync_observed(unsigned event,unsigned hz){if(event==4)stage("software vsync requested Hz",hz);}
+-extern "C" bool native_legacy_gpu_offer(void *,IOMemoryDescriptor *,uint64_t,uint32_t,uint32_t,uint32_t){return false;}
+-extern "C" void native_legacy_gpu_fallback_observed(int){}
++extern "C" void native_legacy_vsync_observed(unsigned event,unsigned hz){
++    static unsigned seenMask;
++    if(event==4)stage("software vsync requested Hz",hz);
++    else if(event<4 && !(seenMask&(1u<<event))){seenMask|=1u<<event;stage("software vsync event",event);}
++}
++extern "C" bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *memory,uint64_t stride,uint32_t width,uint32_t height,uint32_t format){
++    return gpuHandoffPresenter && native_gop_gpu_offer(gpuHandoffPresenter,display,memory,stride,width,height,format);
++}
++extern "C" void native_legacy_gpu_fallback_observed(int status){if(gpuFallbacks++<8)stage("GPU handoff fallback",status);}
+ // Unsupported optional transports stay unavailable; no GPU/DPU completion is claimed.
+-extern "C" bool native_adreno_fences(uint32_t *,uint32_t *){return false;}
+-extern "C" bool native_adreno_fences_detail(uint32_t *,uint32_t *,uint32_t *){return false;}
++extern "C" __attribute__((weak)) bool native_adreno_fences(uint32_t *,uint32_t *){return false;}
++extern "C" __attribute__((weak)) bool native_adreno_fences_detail(uint32_t *,uint32_t *,uint32_t *){return false;}
+ extern "C" uint32_t native_ufs_dpu_map(unsigned,const uint64_t *,unsigned){return 0;}
+ extern "C" {volatile uint32_t native_ufs_dpu_state=0;}
+-extern "C" int native_gpu_trace_enabled(void){return 0;}
+-extern "C" void native_gpu_trace_record(uint32_t,uint32_t,const uint64_t *,uint32_t){}
++extern "C" __attribute__((weak)) int native_gpu_trace_enabled(void){return 0;}
++#include "GpuProblemText.h"
++extern "C" __attribute__((weak)) void native_gpu_trace_record(uint32_t,uint32_t,const uint64_t *,uint32_t){}
++extern "C" void native_gpu_trace_problem_observed(uint32_t event,uint32_t pid,const uint64_t *values,uint32_t count){
++    static unsigned generalCount,criticalCount;
++    char line[200];bool critical=false;
++    if(!apolloGpuProblemText(event,pid,values,count,line,sizeof(line),&critical))return;
++    // Separate reserved capacity keeps common initial notices from consuming fatal-error evidence.
++    if(apolloGpuProblemClaim(critical?&criticalCount:&generalCount,critical?128u:384u))bootlog_stage(line);
++}
+diff --git a/package/gpu/A650VmProbe.cpp b/package/gpu/A650VmProbe.cpp
+index 2f6560e..3dac24d 100644
+--- a/package/gpu/A650VmProbe.cpp
++++ b/package/gpu/A650VmProbe.cpp
+@@ -3,11 +3,11 @@
+ // No accelerator is published and no GPU master may run during this probe.
+ #include <IOKit/IOLib.h>
+ #include "GpuCoreCp.h"
++#include "AdrenoPM4.h"
+ #include "NativeAdrenoGpuContext.h"
++#include "NativeAdrenoRing.h"
+ extern "C" void bootlog_stage(const char *);
+-// This diagnostic counter normally comes from NativeAdrenoRing.cpp, which is
+-// not selected by the memory-only probe. A real ring provides the strong one.
+-extern "C" { __attribute__((weak)) volatile uint32_t native_adreno_table_switches[8]{}; }
++extern "C" { extern volatile uint32_t native_adreno_table_switches[8]; }
+ namespace {
+ NativeAdrenoMemory buffers[2];
+ NativeAdrenoProcessVm *processes[2];
+@@ -66,3 +66,342 @@ extern "C" bool native_a650_vm_probe(void *,const sm8250gpu::CoreCpIo &io,
+  bootlog_stage("Apollo A650 VM: 4 routes, 2 private roots/ASIDs, same VA/different BOs; bank0 disabled and memory retired");
+  return true;
+ }
++
++namespace {
++struct LiveRingCookie {
++ const sm8250gpu::CoreCpIo *io;
++ bool (*health)(void *);
++ void *healthCookie;
++};
++struct LivePodState {
++ const sm8250gpu::CoreCpIo *io;
++ sm8250gpu::GxPowerObservation gxObs;
++ sm8250gpu::ZapFullObservation zapObs;
++ NativeAdrenoGmuContextReport ctxReport;
++ NativeAdrenoProcessVm *procs[2];
++ uint64_t targetHandles[2], ibHandles[2];
++ LiveRingCookie ringCookie;
++ bool bank0Owned, usedBus, stuck, busHalted, testOk;
++ uint32_t rbbmAfterBoot, cpHwFault, cpProtect, rptrAfterBoot;
++ uint32_t finalFence, submissions, lastObserved[2][3];
++};
++static LivePodState livePod;
++static NativeAdrenoRing liveRing;
++static NativeAdrenoMemory liveTargets[2];
++static NativeAdrenoMemory liveIbs[2];
++
++int liveRingWrite32(void *c, uint32_t reg, uint32_t val) {
++ auto *rc = static_cast<LiveRingCookie *>(c);
++ if (!rc || !rc->io || reg >= 0x10000u) return -1;
++ return rc->io->writeGpu32(rc->io->cookie, reg * 4u, val) ? 0 : -1;
++}
++int liveRingRead32(void *c, uint32_t reg, uint32_t *val) {
++ auto *rc = static_cast<LiveRingCookie *>(c);
++ if (!rc || !rc->io || !val || reg >= 0x10000u) return -1;
++ return rc->io->gxIo.readGpu32(rc->io->gxIo.gmuIo.cookie, reg * 4u, val) ? 0 : -1;
++}
++int liveRingBarrier(void *) {
++ __asm__ volatile("dsb sy" ::: "memory");
++ return 0;
++}
++int liveRingHealth(void *c) {
++ auto *rc = static_cast<LiveRingCookie *>(c);
++ return (rc && rc->health && rc->health(rc->healthCookie)) ? 0 : -1;
++}
++int liveRingPublish(void *, const volatile uint32_t *words, size_t bytes) {
++ return NativeAdrenoMaintainOwnedPages(const_cast<uint32_t *>(words), bytes, NativeAdrenoClean) == kIOReturnSuccess ? 0 : -1;
++}
++int liveRingAcquire(void *, volatile uint32_t *words, size_t bytes) {
++ return NativeAdrenoMaintainOwnedPages(const_cast<uint32_t *>(words), bytes, NativeAdrenoInvalidate) == kIOReturnSuccess ? 0 : -1;
++}
++uint64_t liveRingNowUs(void *c) {
++ auto *io = static_cast<const sm8250gpu::CoreCpIo *>(c);
++ uint64_t us = 0;
++ if (io && io->gxIo.nowUs) (void)io->gxIo.nowUs(io->gxIo.gmuIo.cookie, &us);
++ return us;
++}
++int liveRingIdle(void *c) {
++ auto *io = static_cast<const sm8250gpu::CoreCpIo *>(c);
++ if (io && io->gxIo.delayUs) io->gxIo.delayUs(io->gxIo.gmuIo.cookie, 100u);
++ return 0;
++}
++
++bool teardownLiveProcessVms(NativeAdrenoGpuContext *context) {
++ bool ok = true;
++ for (unsigned p = 0; p < 2u; ++p) {
++  if (livePod.procs[p]) {
++   if (livePod.targetHandles[p]) {
++    if (livePod.procs[p]->vm()->unmap(livePod.targetHandles[p]) != kIOReturnSuccess) ok = false;
++    else livePod.targetHandles[p] = 0;
++   }
++   if (livePod.ibHandles[p]) {
++    if (livePod.procs[p]->vm()->unmap(livePod.ibHandles[p]) != kIOReturnSuccess) ok = false;
++    else livePod.ibHandles[p] = 0;
++   }
++  }
++  if (liveTargets[p].backed() && liveTargets[p].release() != kIOReturnSuccess) ok = false;
++  if (liveIbs[p].backed() && liveIbs[p].release() != kIOReturnSuccess) ok = false;
++  if (livePod.procs[p]) {
++   if (context->destroyVm(livePod.procs[p]) != kIOReturnSuccess) ok = false;
++   else livePod.procs[p] = nullptr;
++  }
++ }
++ return ok;
++}
++
++bool onLiveGxReady(void *, sm8250gpu::GxPowerObservation &,
++                   bool (*checkHealth)(void *), void *healthCookie, bool *retainResources) {
++ const auto &io = *livePod.io;
++ *retainResources = false;
++ if (!checkHealth || !checkHealth(healthCookie) || !io.setBank0Owned || !io.setBank0Owned(healthCookie, true)) {
++  return false;
++ }
++ livePod.bank0Owned = true;
++
++ NativeAdrenoGpuLayout layout{};
++ layout.iovas[0] = 0x01100000u; layout.bytes[0] = 0x8000u;
++ layout.iovas[1] = 0x01000000u; layout.bytes[1] = GpuRingBytes;
++ layout.iovas[2] = 0x01200000u; layout.bytes[2] = GpuPageBytes;
++ layout.iovas[4] = 0x01300000u; layout.bytes[4] = GpuPageBytes;
++ layout.permissions[1] = layout.permissions[2] = layout.permissions[4] =
++  ArmSmmu4KRead | ArmSmmu4KWrite | ArmSmmu4KPrivileged;
++ const ArmSmmu4KStream streams[4] = {{0u, 0u}, {3u, 1u}, {4u, 1024u}, {5u, 1025u}};
++ auto &smmuIo = io.gxIo.gmuIo.leaseIo.smmuIo;
++ for (const auto &st : streams) {
++  if (!io.writeCoreFaultS2cr || !io.writeCoreFaultS2cr(io.cookie, st.slot, sm8250gpu::SmmuS2crFault)) {
++   *retainResources = true;
++   return false;
++  }
++ }
++ ArmSmmu4KStreamResult preCheck{};
++ if (ArmSmmu4KCheckFaultedStreams(&smmuIo, streams, 4u, 0u, &preCheck) != ArmSmmu4KSuccess) {
++  *retainResources = true;
++  return false;
++ }
++ IOReturn ctxRes = NativeAdrenoGpuContextBringupConfigured(
++  &smmuIo, 0u, 2u, streams, 4u, &layout, stage, &livePod.ctxReport);
++ value("live-context-status", uint32_t(ctxRes));
++ value("live-input-bits", NativeAdrenoGpuContextInputBits());
++ value("live-output-bits", livePod.ctxReport.output_bits);
++ value("live-routes", livePod.ctxReport.routes_verified);
++ NativeAdrenoGpuContext *context = NativeAdrenoGpuContextObject();
++ if (ctxRes != kIOReturnSuccess || !context || livePod.ctxReport.routes_verified != 4u || !checkHealth(healthCookie)) {
++  *retainResources = true;
++  return false;
++ }
++
++ if (sm8250gpu::runZapFullAuth(io.zapIo, io.zapMdt, io.zapMdtBytes, io.zapSeg, io.zapSegBytes,
++                               io.pageSize, false, livePod.zapObs) != sm8250gpu::ZapFullPassed ||
++     !livePod.zapObs.authenticated || !checkHealth(healthCookie)) {
++  *retainResources = true;
++  return false;
++ }
++
++ auto &sqeMem = const_cast<NativeAdrenoMemory &>(context->buffer(0));
++ auto &ringMem = const_cast<NativeAdrenoMemory &>(context->buffer(1));
++ auto &memptrsMem = const_cast<NativeAdrenoMemory &>(context->buffer(2));
++ auto &scratchMem = const_cast<NativeAdrenoMemory &>(context->buffer(4));
++ if (io.sqeFwBytes <= 8u || io.sqeFwBytes - 4u > 0x8000u || !sqeMem.mapping() ||
++     !ringMem.mapping() || !memptrsMem.mapping() || !scratchMem.mapping()) {
++  *retainResources = true;
++  return false;
++ }
++ memcpy(sqeMem.mapping(), io.sqeFw + 4u, io.sqeFwBytes - 4u);
++ if (sqeMem.publishForDevice(0u, 0x8000u, false, true, NativeAdrenoPhaseWrite) != kIOReturnSuccess) {
++  *retainResources = true;
++  return false;
++ }
++
++ if (!sm8250gpu::initCoreAndStartSqe(io, 0x01100000u, 0x01000000u, 12u | (2u << 8),
++                                      checkHealth, healthCookie, livePod.rbbmAfterBoot, livePod.cpHwFault,
++                                      livePod.cpProtect, livePod.rptrAfterBoot, livePod.usedBus, livePod.stuck)) {
++  goto halt_bus;
++ }
++ bootlog_stage("Apollo A650 Live VM: SQE alive under NativeAdrenoGpuContext bank0");
++
++ {
++  livePod.ringCookie = {&io, checkHealth, healthCookie};
++  NativeAdrenoRingIo rIo{&livePod.ringCookie, liveRingWrite32, liveRingRead32, liveRingBarrier, nullptr, nullptr, liveRingHealth};
++  NativeAdrenoRingCache rCache{nullptr, liveRingPublish, liveRingAcquire};
++  NativeAdrenoRingClock rClock{const_cast<sm8250gpu::CoreCpIo *>(&io), liveRingNowUs, liveRingIdle};
++  if (liveRing.selectA650Polled() != kIOReturnSuccess ||
++      liveRing.attach(&rIo, &rCache, ringMem.mapping(), GpuRingBytes, 0x01000000u,
++                      memptrsMem.mapping(), GpuPageBytes, 0x01200000u) != kIOReturnSuccess) {
++   livePod.stuck = true;
++   goto halt_bus;
++  }
++
++  uint32_t fence = 0u, observed = 0u;
++  uint32_t meInit[9]{};
++  if (AdrenoPM4Type7(0x48u, 8u, &meInit[0]) != AdrenoPM4Success) { livePod.stuck = true; goto halt_bus; }
++  meInit[1] = 0x0000002fu; meInit[2] = 0x00000003u; meInit[3] = 0x20000000u;
++  if (liveRing.submit(meInit, 9u, &fence) != kIOReturnSuccess ||
++      liveRing.wait(fence, &rClock, 2000000u, &observed) != NativeAdrenoRingFenceComplete) {
++   livePod.stuck = true;
++   goto halt_bus;
++  }
++
++  uint32_t secZero[2]{};
++  if (AdrenoPM4Type7(0x66u, 1u, &secZero[0]) != AdrenoPM4Success ||
++      liveRing.submit(secZero, 2u, &fence) != kIOReturnSuccess ||
++      liveRing.wait(fence, &rClock, 2000000u, &observed) != NativeAdrenoRingFenceComplete) {
++   livePod.stuck = true;
++   goto halt_bus;
++  }
++
++  uint32_t kernWrite[4]{};
++  if (AdrenoPM4Type7(0x3du, 3u, &kernWrite[0]) != AdrenoPM4Success) { livePod.stuck = true; goto halt_bus; }
++  kernWrite[1] = 0x01300000u; kernWrite[2] = 0u; kernWrite[3] = 0x600dc0deu;
++  if (liveRing.submit(kernWrite, 4u, &fence) != kIOReturnSuccess ||
++      liveRing.wait(fence, &rClock, 2000000u, &observed) != NativeAdrenoRingFenceComplete ||
++      scratchMem.acquireDeviceWrites(0u, GpuPageBytes, NativeAdrenoPhaseComplete) != kIOReturnSuccess ||
++      static_cast<const volatile uint32_t *>(scratchMem.mapping())[0] != 0x600dc0deu) {
++   livePod.stuck = true;
++   goto halt_bus;
++  }
++  bootlog_stage("Apollo A650 Live VM: CP_ME_INIT + SECURE_MODE + NativeAdrenoRing kernel test passed");
++
++  if (context->enableSwitching() != kIOReturnSuccess) {
++   livePod.stuck = true;
++   goto halt_bus;
++  }
++  uint64_t ttbr[2]{};
++  for (unsigned p = 0; p < 2u; ++p) {
++   if (context->createVm(&livePod.procs[p]) != kIOReturnSuccess || !livePod.procs[p]) {
++    livePod.stuck = true;
++    goto halt_bus;
++   }
++   ttbr[p] = livePod.procs[p]->vm()->ttbr0();
++   if (liveTargets[p].allocate(65536u, livePod.ctxReport.output_bits, true, 65536u) != kIOReturnSuccess ||
++       liveIbs[p].allocate(65536u, livePod.ctxReport.output_bits, true, 65536u) != kIOReturnSuccess) {
++    livePod.stuck = true;
++    goto halt_bus;
++   }
++   auto *tWords = static_cast<volatile uint32_t *>(liveTargets[p].mapping());
++   for (unsigned w = 0; w < 4u; ++w) tWords[w] = 0x11110000u + p;
++   if (liveTargets[p].publishForDevice(0u, 4096u, true, true, NativeAdrenoPhaseWrite) != kIOReturnSuccess ||
++       livePod.procs[p]->vm()->map(&liveTargets[p], 0u, GpuClientVaStart,
++                                   ArmSmmu4KRead | ArmSmmu4KWrite, 0u, 2u, &livePod.targetHandles[p]) != kIOReturnSuccess ||
++       livePod.procs[p]->vm()->map(&liveIbs[p], 0u, GpuClientVaStart + 0x20000u,
++                                   ArmSmmu4KRead, 0u, 2u, &livePod.ibHandles[p]) != kIOReturnSuccess) {
++    livePod.stuck = true;
++    goto halt_bus;
++   }
++  }
++  if (!ttbr[0] || !ttbr[1] || ttbr[0] == ttbr[1] ||
++      (ttbr[0] & 0xffffffffffffULL) == (ttbr[1] & 0xffffffffffffULL) ||
++      (ttbr[0] >> 48) == (ttbr[1] >> 48)) {
++   livePod.stuck = true;
++   goto halt_bus;
++  }
++  value("live-asid0", ttbr[0] >> 48);
++  value("live-asid1", ttbr[1] >> 48);
++
++  static uint32_t ringCmd[64];
++  if (AdrenoPM4Type7(0x3fu, 3u, &ringCmd[0]) != AdrenoPM4Success) { livePod.stuck = true; goto halt_bus; }
++  ringCmd[1] = 0x00020000u; ringCmd[2] = 1u; ringCmd[3] = 6u;
++  for (unsigned k = 4u; k < 64u; ++k) {
++   if (AdrenoPM4Type7(0x10u, 0u, &ringCmd[k]) != AdrenoPM4Success) { livePod.stuck = true; goto halt_bus; }
++  }
++
++  unsigned prevP = ~0u;
++  for (unsigned round = 0u; round < 140u; ++round) {
++   const unsigned p = (round / 2u) & 1u;
++   const uint32_t asid = uint32_t(ttbr[p] >> 48);
++   const uint32_t expected0 = 0xA6500000u | (asid << 12) | round;
++   const uint32_t expected1 = round ^ 0x5A5A5A5Au;
++   auto *ibWords = static_cast<uint32_t *>(liveIbs[p].mapping());
++   if (AdrenoPM4Type7(0x3du, 4u, &ibWords[0]) != AdrenoPM4Success ||
++       AdrenoPM4Type7(0x10u, 0u, &ibWords[5]) != AdrenoPM4Success) {
++    livePod.stuck = true;
++    goto halt_bus;
++   }
++   ibWords[1] = 0u; ibWords[2] = 1u; ibWords[3] = expected0; ibWords[4] = expected1;
++   if (liveIbs[p].publishForDevice(0u, 4096u, false, true, NativeAdrenoPhaseWrite) != kIOReturnSuccess) {
++    livePod.stuck = true;
++    goto halt_bus;
++   }
++   if (p != prevP) {
++    if (context->writeTtbr0(ttbr[p]) != kIOReturnSuccess) { livePod.stuck = true; goto halt_bus; }
++    liveRing.useContext(asid);
++    prevP = p;
++   }
++   if (liveRing.submitFramed(ringCmd, 64u, &fence) != kIOReturnSuccess ||
++       liveRing.wait(fence, &rClock, 2000000u, &observed) != NativeAdrenoRingFenceComplete) {
++    livePod.stuck = true;
++    goto halt_bus;
++   }
++   if (round < 4u || round >= 136u) {
++    if (liveTargets[p].acquireDeviceWrites(0u, 4096u, NativeAdrenoPhaseComplete) != kIOReturnSuccess) {
++     livePod.stuck = true;
++     goto halt_bus;
++    }
++    const auto *tWords = static_cast<const volatile uint32_t *>(liveTargets[p].mapping());
++    livePod.lastObserved[p][0] = tWords[0];
++    livePod.lastObserved[p][1] = tWords[1];
++    livePod.lastObserved[p][2] = tWords[2];
++    if (tWords[0] != expected0 || tWords[1] != expected1 || tWords[2] != 0x11110000u + p) {
++     livePod.stuck = true;
++     goto halt_bus;
++    }
++   }
++  }
++  livePod.finalFence = fence;
++  livePod.submissions = liveRing.submissions();
++  if (context->writeTtbr0(context->vm()->ttbr0()) != kIOReturnSuccess ||
++      !teardownLiveProcessVms(context) ||
++      liveRing.detach() != kIOReturnSuccess) {
++   livePod.stuck = true;
++   goto halt_bus;
++  }
++  livePod.testOk = true;
++ }
++
++halt_bus:
++ if (livePod.usedBus) {
++  livePod.busHalted = sm8250gpu::haltCoreBus(io, livePod.stuck);
++  if (!livePod.busHalted) *retainResources = true;
++ }
++ return livePod.testOk && livePod.busHalted && checkHealth(healthCookie);
++}
++
++void onLiveAfterSlumber(void *, sm8250gpu::GxPowerObservation &gxObs,
++                        bool (*checkHealth)(void *), void *healthCookie, bool *retainResources) {
++ *retainResources = false;
++ NativeAdrenoGpuContext *context = NativeAdrenoGpuContextObject();
++ if (!gxObs.gxCollapsedAfterSlumber || !livePod.busHalted || !livePod.bank0Owned) {
++  *retainResources = true;
++  return;
++ }
++ if (!context || livePod.procs[0] || livePod.procs[1] ||
++     context->retireQuiesced() != kIOReturnSuccess ||
++     !livePod.io->setBank0Owned(healthCookie, false) ||
++     !checkHealth(healthCookie)) {
++  *retainResources = true;
++  livePod.testOk = false;
++  return;
++ }
++ livePod.bank0Owned = false;
++}
++} // namespace
++
++extern "C" bool native_a650_live_vm_probe(const sm8250gpu::CoreCpIo &io, const uint8_t *gmuFw,
++                                          size_t gmuFwBytes, sm8250gpu::SmmuLeaseState &leaseState) {
++ livePod = {};
++ livePod.io = &io;
++ const sm8250gpu::GxReadySession gxSession = {onLiveGxReady, onLiveAfterSlumber, nullptr};
++ const sm8250gpu::GxPowerResult res =
++  sm8250gpu::runGmuGxPowerSession(io.gxIo, gmuFw, gmuFwBytes, leaseState, &gxSession, livePod.gxObs);
++ if (livePod.gxObs.clocksMustRetain || leaseState.clocksMustRetain) {
++  leaseState.clocksMustRetain = true;
++ }
++ value("live-gx-result", uint64_t(int64_t(res)));
++ value("live-final-fence", livePod.finalFence);
++ value("live-submissions", livePod.submissions);
++ value("live-table-switches-cpu", native_adreno_table_switches[1]);
++ value("live-vm0-w0", livePod.lastObserved[0][0]);
++ value("live-vm1-w0", livePod.lastObserved[1][0]);
++ value("live-bus-halted", livePod.busHalted);
++ value("live-gx-collapsed", livePod.gxObs.gxCollapsedAfterSlumber);
++ return res == sm8250gpu::GxPowerPassed && livePod.testOk;
++}
+diff --git a/scripts/build-apollo-gop.py b/scripts/build-apollo-gop.py
+index 536852c..10e8a90 100644
+--- a/scripts/build-apollo-gop.py
++++ b/scripts/build-apollo-gop.py
+@@ -232,13 +232,29 @@ def compile_cpp(source,output):
+     command+=['-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-c99-designator',
+         '-Wno-reorder-init-list','-Wno-deprecated-enum-enum-conversion','-Wno-unnecessary-virtual-specifier',
+         '-Wno-missing-designated-field-initializers','-mgeneral-regs-only',
+-        '-I',str(ROOT/'.cache/xnu-work/osfmk'),'-I',str(OUT)]
++        '-I',str(ROOT/'.cache/xnu-work/osfmk'),'-I',str(OUT),
++        '-I',str(ROOT/'drivers/GopFramebuffer')]
+     run(command,cwd=r['directory'])
+     from kernel_target import check_object
+     check_object(output.read_bytes(),source.name)
+ source=ROOT/'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
+-if hashlib.sha256(source.read_bytes()).hexdigest()!='465f5ebfe1df7228c66ecebd2b17a9971a7af64882efd132a907b1b0abacb78a':
++if hashlib.sha256(source.read_bytes()).hexdigest()!='b5f61340193d97a1436265077fbabc7b79b62579875e8b002360861edd9fbd5f':
+     raise SystemExit('Unexpected GopFramebuffer backend source')
++# The firmware GOP is already the active primary display. In 24A446 the
++# original swap_submit drops valid swaps (returning success) when requested=0.
++# The shared backend only announces powered=1, skipping requested entirely.
++# Keep this board correction in the generated copy: core sources are reset by
++# feed preparation. The original source hash above pins the replacement input.
++backend_source=source
++backend=source.read_text()
++old_request='OriginalLegacyStateRequest request={1,0,0,1,1,{}};'
++require(backend.count(old_request)==1,'Firmware state announcement changed')
++backend=backend.replace(old_request,
++    'OriginalLegacyStateRequest request={0,1,0,1,1,{}};')
++backend=backend.replace('with only the powered word named.',
++    'with requested and powered named for the active firmware GOP (Apollo correction).')
++source=OUT/'NativeLegacyDisplay.cpp'
++source.write_text(backend)
+ compile_cpp(source,OUT/'NativeLegacyDisplay.o')
+ 
+ 
+@@ -331,24 +347,35 @@ for filename in ('original-bindings','original-addresses'):
+ late=OUT/'NativeLegacyDisplay.late.o'
+ run([shutil.which('llvm-objcopy') or '/usr/bin/llvm-objcopy','--remove-section=__DATA,__mod_init_func',
+      '--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp',obj,late])
++gop_source=ROOT/'drivers/GopFramebuffer/NativeGOPPresenter.cpp'
++gop_obj=OUT/'NativeGOPPresenter.o'
++gop_late=OUT/'NativeGOPPresenter.late.o'
++compile_cpp(gop_source,gop_obj)
++run([shutil.which('llvm-objcopy') or '/usr/bin/llvm-objcopy','--remove-section=__DATA,__mod_init_func',
++     '--globalize-symbol=__GLOBAL__sub_I_NativeGOPPresenter.cpp',gop_obj,gop_late])
+ for filename in ('Startup','Support'):
+     compile_cpp(DEVICE/'package/display'/(filename+'.cpp'),OUT/(filename+'.o'))
++touch_probe=DEVICE/'package/touch/ApolloTouchBoardProbe.cpp'
++compile_cpp(touch_probe,OUT/'ApolloTouchBoardProbe.o')
+ archive=OUT/'libNativeLegacyDisplay.late.a'
+ archive.unlink(missing_ok=True)
+-run([shutil.which('llvm-ar') or '/usr/bin/llvm-ar','rcs',archive,late,OUT/'original-bindings.o',
+-     OUT/'original-addresses.o',OUT/'Startup.o',OUT/'Support.o'])
++run([shutil.which('llvm-ar') or '/usr/bin/llvm-ar','rcs',archive,late,gop_late,OUT/'original-bindings.o',
++     OUT/'original-addresses.o',OUT/'Startup.o',OUT/'Support.o',OUT/'ApolloTouchBoardProbe.o'])
+ (OUT/'apollo-build.json').write_text(json.dumps(dict(original_collection_sha256=abi['kernelcache_sha256'],
+-    fixture_sha256=sha(ABI_PATH),backend_sha256=sha(source),archive_sha256=sha(archive),
++    fixture_sha256=sha(ABI_PATH),backend_sha256=sha(source),presenter_sha256=sha(gop_source),archive_sha256=sha(archive),
+     compiled_slots=len(compiled),owned_slots=owned,original_imports=len(bindings),
+     hardware_qualified=False),indent=2)+'\n')
+ # The core linker requires a report tied to this archive and all adapter inputs.
+ late_raw=late.read_bytes()
++gop_raw=gop_obj.read_bytes()
++gop_late_raw=gop_late.read_bytes()
+ def text_bytes(data):
+     return [data[section['fileoff']:section['fileoff']+section['size']]
+             for segment in macho(data)['segments'] for section in segment['sections']
+             if section['name']=='__text']
+ require(text_bytes(raw)==text_bytes(late_raw),'Late staging preserves backend instructions')
+-sources=[source,ABI_PATH,DEVICE/'package/display/Startup.cpp',DEVICE/'package/display/Support.cpp',
++require(text_bytes(gop_raw)==text_bytes(gop_late_raw),'Late staging preserves presenter instructions')
++sources=[backend_source,source,gop_source,touch_probe,ABI_PATH,DEVICE/'package/display/Startup.cpp',DEVICE/'package/display/GpuProblemText.h',DEVICE/'package/display/Support.cpp',
+          Path(__file__).resolve(),OUT/'OriginalLegacyFramebufferABI.h']
+ sources += [ROOT/'drivers/GopFramebuffer'/name for name in
+             ('NativeLegacyRequest.h','NativeHalfCodes.h','NativeGOPWire.h','NativeGpuTrace.h')]
+diff --git a/scripts/build-apollo-gpu-probe.py b/scripts/build-apollo-gpu-probe.py
+index 92eafc6..603b7ea 100644
+--- a/scripts/build-apollo-gpu-probe.py
++++ b/scripts/build-apollo-gpu-probe.py
+@@ -21,7 +21,7 @@ context_source=(device/context_entry['local']).resolve()
+ out=tree/'build/apollo-gpu-probe';out.mkdir(parents=True,exist_ok=True)
+ r=json.loads((tree/'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
+ objects=[]
+-for filename,output in [('NativeGpuProbe.cpp','Sm8250GpuProbe.o'),('NativeGpuCxTest.cpp','Sm8250GpuCxTest.o'),('NativeGpuClockTest.cpp','Sm8250GpuClockTest.o'),('NativeGpuGmuRead.cpp','Sm8250GpuGmuRead.o'),('NativeGpuAddressRead.cpp','Sm8250GpuAddressRead.o'),('NativeGpuTcmTest.cpp','Sm8250GpuTcmTest.o'),('NativeGpuScmQuery.cpp','Sm8250GpuScmQuery.o'),('NativeGpuZapMetadata.cpp','Sm8250GpuZapMetadata.o'),('NativeGpuContextTest.cpp','Sm8250GpuContextTest.o'),('NativeGpuFaultIrq.cpp','Sm8250GpuFaultIrq.o'),('NativeGpuDisabledLease.cpp','Sm8250GpuDisabledLease.o'),('NativeGpuGmuTables.cpp','Sm8250GpuGmuTables.o'),('NativeGpuSmmuLease.cpp','Sm8250GpuSmmuLease.o'),('NativeGpuGmuBoot.cpp','Sm8250GpuGmuBoot.o'),('NativeGpuGxPower.cpp','Sm8250GpuGxPower.o'),('NativeGpuZapAuth.cpp','Sm8250GpuZapAuth.o'),('NativeGpuCoreCp.cpp','Sm8250GpuCoreCp.o')]:
++for filename,output in [('NativeGpuProbe.cpp','Sm8250GpuProbe.o'),('NativeEpssCpu.cpp','Sm8250EpssCpu.o'),('NativeGpuCxTest.cpp','Sm8250GpuCxTest.o'),('NativeGpuClockTest.cpp','Sm8250GpuClockTest.o'),('NativeGpuGmuRead.cpp','Sm8250GpuGmuRead.o'),('NativeGpuAddressRead.cpp','Sm8250GpuAddressRead.o'),('NativeGpuTcmTest.cpp','Sm8250GpuTcmTest.o'),('NativeGpuScmQuery.cpp','Sm8250GpuScmQuery.o'),('NativeGpuZapMetadata.cpp','Sm8250GpuZapMetadata.o'),('NativeGpuContextTest.cpp','Sm8250GpuContextTest.o'),('NativeGpuFaultIrq.cpp','Sm8250GpuFaultIrq.o'),('NativeGpuDisabledLease.cpp','Sm8250GpuDisabledLease.o'),('NativeGpuGmuTables.cpp','Sm8250GpuGmuTables.o'),('NativeGpuSmmuLease.cpp','Sm8250GpuSmmuLease.o'),('NativeGpuGmuBoot.cpp','Sm8250GpuGmuBoot.o'),('NativeGpuGxPower.cpp','Sm8250GpuGxPower.o'),('NativeGpuZapAuth.cpp','Sm8250GpuZapAuth.o'),('NativeGpuCoreCp.cpp','Sm8250GpuCoreCp.o')]:
+  obj=out/output;a=r['arguments'];command=[];i=0
+  while i<len(a):
+   v=a[i]
+@@ -78,10 +78,10 @@ command+=['-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-c99-designat
+  '-I',str(tree/'.cache/xnu-work/osfmk'),'-I',str(smmu_kit),'-I',str(fw_kit),'-I',str(source),'-I',str(ring_source)]
+ subprocess.run(command,cwd=r['directory'],check=True)
+ check_object(obj.read_bytes(),'Apollo bounded A650 ring integration');objects.append(obj)
+-# Reuse the native memory/VM/context implementation with an A650-safe layout.
+-# No A740 board, GMU, ring, CP initialization, IRQ or publisher source is linked.
+-context_files=[context_source/(name+'.cpp') for name in ['NativeAdrenoCpu','NativeAdrenoMemory','NativeAdrenoSmmuMemory','NativeAdrenoVm','NativeAdrenoSmmuContext','NativeAdrenoGpuContext','NativeAdrenoPool']]
+-context_files.append(device/'package/gpu/A650VmProbe.cpp')
++# Reuse the native memory/VM/context/service implementation with an A650-safe layout.
++# No A740 board, GMU, A740 CP initialization, IRQ or hardware init is enabled.
++context_files=[context_source/(name+'.cpp') for name in ['NativeAdrenoCpu','NativeAdrenoMemory','NativeAdrenoSmmuMemory','NativeAdrenoVm','NativeAdrenoSmmuContext','NativeAdrenoGpuContext','NativeAdrenoPool','NativeAdrenoPreempt','NativeAdrenoRing','NativeAdrenoTimer','NativeAdrenoSha256','NativeAdrenoSubmit','NativeAdrenoUserClient','NativeAdrenoPublish']]
++context_files+=[device/'package/gpu/A650VmProbe.cpp',device/'package/gpu/A650Service.cpp']
+ for src in context_files:
+  obj=out/(src.stem+'.o');a=r['arguments'];command=[];i=0
+  while i<len(a):
+@@ -93,11 +93,69 @@ for src in context_files:
+   elif not v.startswith('-W'):command.append(v)
+   i+=1
+  command+=['-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-c99-designator','-Wno-reorder-init-list',
+-  '-Wno-deprecated-enum-enum-conversion','-Wno-missing-designated-field-initializers','-mgeneral-regs-only',
++  '-Wno-deprecated-enum-enum-conversion','-Wno-missing-designated-field-initializers',
++  '-Wno-unnecessary-virtual-specifier','-Wno-overloaded-virtual','-mgeneral-regs-only',
+   '-I',str(tree/'.cache/xnu-work/osfmk'),'-I',str(smmu_kit),'-I',str(fw_kit),'-I',str(source),
+   '-I',str(context_source),'-I',str(unixnu_kits/'AdrenoPM4')]
+  subprocess.run(command,cwd=r['directory'],check=True)
+- check_object(obj.read_bytes(),'A650 native VM/context qualification');objects.append(obj)
++ check_object(obj.read_bytes(),'A650 native VM/context/service qualification');objects.append(obj)
++# Staged AGXAccelerator class deriving from original IOAcceleratorES (24A446 ABI).
++import struct
++from kernel_target import TRIPLE
++accel_plan=json.loads((device.parent/'UniXNU/scripts/data/ioaccelerator-base-abi-24A446.json').read_text())
++if accel_plan['operational_overrides'] or accel_plan['instance_bytes']!=136 or accel_plan['virtual_entries']!=168:
++ raise SystemExit('Unexpected IOAcceleratorES ABI fixture')
++accel_obj=out/'NativeAdrenoAccelerator.o';accel_late=out/'NativeAdrenoAccelerator.late.o'
++a=r['arguments'];command=[];i=0
++while i<len(a):
++ v=a[i]
++ if v==r['file']:command.append(str(context_source/'NativeAdrenoAccelerator.cpp'))
++ elif v=='-o':command+=['-o',str(accel_obj)];i+=1
++ elif v in ('-MF','-MT','-MJ'):i+=1
++ elif v=='-Xclang' and a[i+1].startswith('-W'):i+=1
++ elif not v.startswith('-W'):command.append(v)
++ i+=1
++command+=['-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-c99-designator','-Wno-reorder-init-list',
++ '-Wno-deprecated-enum-enum-conversion','-Wno-missing-designated-field-initializers',
++ '-Wno-unnecessary-virtual-specifier','-Wno-overloaded-virtual','-mgeneral-regs-only',
++ '-I',str(tree/'.cache/xnu-work/osfmk'),'-I',str(device.parent/'UniXNU/drivers/AdrenoMetal')]
++subprocess.run(command,cwd=r['directory'],check=True)
++check_object(accel_obj.read_bytes(),'AGXAccelerator object')
++sys.path.insert(0,str(unixnu_kits/'XnuPrelink'))
++from native_prelink import macho as _raw_macho
++def _macho_obj(data):
++ if len(data)>=12 and struct.unpack_from('<I',data,8)[0]&0xff==2:data=data[:8]+bytes(4)+data[12:]
++ return _raw_macho(data)
++raw_acc=accel_obj.read_bytes();im_acc=_macho_obj(raw_acc)
++st_acc=next(pos for c,pos,_ in im_acc['commands'] if c==2)
++at_acc,cnt_acc,str_acc,_=struct.unpack_from('<4I',raw_acc,st_acc+8)
++acc_syms=[(raw_acc[str_acc+ix:raw_acc.index(b'\0',str_acc+ix)].decode(),kind) for k in range(cnt_acc) for ix,kind,_,_,_ in [struct.unpack_from('<IBBHQ',raw_acc,at_acc+k*16)]]
++mangled_base='15IOAcceleratorES'
++base_bindings={f'__ZN{mangled_base}C2EPK11OSMetaClass':int(accel_plan['protected_compatible_constructor_aliases'][0],16),
++ f'__ZN{mangled_base}D2Ev':int(accel_plan['nondeleting_destructor'],16),
++ f'__ZN{mangled_base}10gMetaClassE':int(accel_plan['metaclass'],16)}
++undef_base={n for n,k in acc_syms if k==1 and mangled_base in n}
++if (undef_base-set(base_bindings)) or not (undef_base&set(base_bindings)):
++ raise SystemExit(f'Unexpected IOAcceleratorES imports: {sorted(undef_base)}')
++slide_acc=int(accel_plan['collection_slide'],16)
++agx_text='.text\n.p2align 2\n';agx_addr=''
++for sym_name,sym_va in sorted(base_bindings.items()):
++ if sym_name not in undef_base:continue
++ if sym_name.endswith('gMetaClassE'):
++  agx_addr+=f'.globl {sym_name}\n.set {sym_name}, {sym_va+slide_acc:#x}\n'
++ else:
++  agx_addr+=f'.globl {sym_name}.original\n.set {sym_name}.original, {sym_va+slide_acc:#x}\n'
++  agx_text+=f'.globl {sym_name}\n{sym_name}:\n bti c\n b {sym_name}.original\n'
++(out/'agx-original-bindings.S').write_text(agx_text)
++(out/'agx-original-addresses.S').write_text(agx_addr)
++for sname in ('agx-original-bindings','agx-original-addresses'):
++ subprocess.run([r['arguments'][0],'-target',TRIPLE,'-c',str(out/(sname+'.S')),'-o',str(out/(sname+'.o'))],check=True)
++ check_object((out/(sname+'.o')).read_bytes(),sname)
++ objects.append(out/(sname+'.o'))
++objcopy=shutil.which('llvm-objcopy') or '/opt/unixnu-linux/llvm/bin/llvm-objcopy'
++subprocess.run([objcopy,'--remove-section=__DATA,__mod_init_func','--globalize-symbol=__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp',str(accel_obj),str(accel_late)],check=True)
++check_object(accel_late.read_bytes(),'Staged AGXAccelerator')
++objects.append(accel_late)
+ # Board-owned firmware remains private. Only the pinned metadata/firmware blobs
+ # are embedded in local build output; their paths remain default-off.
+ subprocess.run([sys.executable,str(device/'scripts/verify-a650-zap.py')],stdout=subprocess.DEVNULL,check=True)
+@@ -145,5 +203,5 @@ if not archive.is_file():raise SystemExit('Build shared storage first')
+ subprocess.run([shutil.which('llvm-ar'),'rcs',str(archive),*[str(x) for x in objects]],check=True)
+ sha=lambda p:hashlib.sha256(Path(p).read_bytes()).hexdigest()
+ (out/'build-report.json').write_text(json.dumps(dict(source_sha256=sha(source/'NativeGpuProbe.cpp'),
+- protocol_sha256=sha(source/'ReadOnlyProbe.h'),cx_source_sha256=sha(source/'NativeGpuCxTest.cpp'),cx_protocol_sha256=sha(source/'CxPowerTest.h'),clock_source_sha256=sha(source/'NativeGpuClockTest.cpp'),clock_protocol_sha256=sha(source/'ClockTest.h'),gmu_source_sha256=sha(source/'NativeGpuGmuRead.cpp'),gmu_protocol_sha256=sha(source/'GmuReadOnly.h'),address_source_sha256=sha(source/'NativeGpuAddressRead.cpp'),address_protocol_sha256=sha(source/'AddressReadOnly.h'),tcm_source_sha256=sha(source/'NativeGpuTcmTest.cpp'),tcm_protocol_sha256=sha(source/'TcmTest.h'),scm_source_sha256=sha(source/'NativeGpuScmQuery.cpp'),scm_protocol_sha256=sha(source/'ScmQuery.h'),zap_source_sha256=sha(source/'NativeGpuZapMetadata.cpp'),zap_protocol_sha256=sha(source/'ZapMetadataAuth.h'),context_source_sha256=sha(source/'NativeGpuContextTest.cpp'),context_protocol_sha256=sha(source/'ContextControlTest.h'),fault_irq_source_sha256=sha(source/'NativeGpuFaultIrq.cpp'),fault_irq_protocol_sha256=sha(source/'FaultIrqProbe.h'),irq_delivery_protocol_sha256=sha(source/'IrqDeliveryTest.h'),disabled_lease_source_sha256=sha(source/'NativeGpuDisabledLease.cpp'),disabled_lease_protocol_sha256=sha(source/'DisabledContextLease.h'),gmu_tables_source_sha256=sha(source/'NativeGpuGmuTables.cpp'),gmu_tables_protocol_sha256=sha(source/'GmuTableMemory.h'),smmu_lease_source_sha256=sha(source/'NativeGpuSmmuLease.cpp'),smmu_lease_protocol_sha256=sha(source/'SmmuPolledLease.h'),gmu_boot_source_sha256=sha(source/'NativeGpuGmuBoot.cpp'),gmu_boot_protocol_sha256=sha(source/'GmuBootHfi.h'),gx_power_source_sha256=sha(source/'NativeGpuGxPower.cpp'),gx_power_protocol_sha256=sha(source/'GmuGxPower.h'),zap_auth_source_sha256=sha(source/'NativeGpuZapAuth.cpp'),zap_auth_protocol_sha256=sha(source/'ZapFullAuth.h'),core_cp_source_sha256=sha(source/'NativeGpuCoreCp.cpp'),core_cp_protocol_sha256=sha(source/'GpuCoreCp.h'),a650_ring_protocol_sha256=sha(ring_source/'NativeA650Ring.h'),a650_ring_probe_sha256=sha(device/'package/gpu/A650RingProbe.cpp'),context_sources_sha256={p.name:sha(p) for p in [*context_files,*context_source.glob('*.h')]},armcpu_source_sha256=sha(tree/'drivers/ArmCpu/ArmCpu.cpp'),zap_metadata_sha256=metadata_hash,zap_metadata_bytes=len(metadata),zap_segment_sha256=zap_seg_hash,zap_segment_bytes=len(zap_seg),gmu_firmware_sha256=gmu_fw_hash,gmu_firmware_bytes=len(gmu_fw),sqe_firmware_sha256=sqe_fw_hash,sqe_firmware_bytes=len(sqe_fw),object_sha256={p.name:sha(p) for p in objects},archive_sha256=sha(archive),hypervisor_read_instruction_audited=True,hardware_qualified=False),indent=2)+'\n')
+-print('Read-only SM8250 GPU observation kit built; no accelerator service')
++ protocol_sha256=sha(source/'ReadOnlyProbe.h'),cx_source_sha256=sha(source/'NativeGpuCxTest.cpp'),cx_protocol_sha256=sha(source/'CxPowerTest.h'),clock_source_sha256=sha(source/'NativeGpuClockTest.cpp'),clock_protocol_sha256=sha(source/'ClockTest.h'),gmu_source_sha256=sha(source/'NativeGpuGmuRead.cpp'),gmu_protocol_sha256=sha(source/'GmuReadOnly.h'),address_source_sha256=sha(source/'NativeGpuAddressRead.cpp'),address_protocol_sha256=sha(source/'AddressReadOnly.h'),tcm_source_sha256=sha(source/'NativeGpuTcmTest.cpp'),tcm_protocol_sha256=sha(source/'TcmTest.h'),scm_source_sha256=sha(source/'NativeGpuScmQuery.cpp'),scm_protocol_sha256=sha(source/'ScmQuery.h'),zap_source_sha256=sha(source/'NativeGpuZapMetadata.cpp'),zap_protocol_sha256=sha(source/'ZapMetadataAuth.h'),context_source_sha256=sha(source/'NativeGpuContextTest.cpp'),context_protocol_sha256=sha(source/'ContextControlTest.h'),fault_irq_source_sha256=sha(source/'NativeGpuFaultIrq.cpp'),fault_irq_protocol_sha256=sha(source/'FaultIrqProbe.h'),irq_delivery_protocol_sha256=sha(source/'IrqDeliveryTest.h'),disabled_lease_source_sha256=sha(source/'NativeGpuDisabledLease.cpp'),disabled_lease_protocol_sha256=sha(source/'DisabledContextLease.h'),gmu_tables_source_sha256=sha(source/'NativeGpuGmuTables.cpp'),gmu_tables_protocol_sha256=sha(source/'GmuTableMemory.h'),smmu_lease_source_sha256=sha(source/'NativeGpuSmmuLease.cpp'),smmu_lease_protocol_sha256=sha(source/'SmmuPolledLease.h'),gmu_boot_source_sha256=sha(source/'NativeGpuGmuBoot.cpp'),gmu_boot_protocol_sha256=sha(source/'GmuBootHfi.h'),gx_power_source_sha256=sha(source/'NativeGpuGxPower.cpp'),gx_power_protocol_sha256=sha(source/'GmuGxPower.h'),zap_auth_source_sha256=sha(source/'NativeGpuZapAuth.cpp'),zap_auth_protocol_sha256=sha(source/'ZapFullAuth.h'),core_cp_source_sha256=sha(source/'NativeGpuCoreCp.cpp'),core_cp_protocol_sha256=sha(source/'GpuCoreCp.h'),a650_ring_protocol_sha256=sha(ring_source/'NativeA650Ring.h'),a650_ring_probe_sha256=sha(device/'package/gpu/A650RingProbe.cpp'),context_sources_sha256={p.name:sha(p) for p in [*context_files,*context_source.glob('*.h')]},armcpu_source_sha256=sha(tree/'drivers/ArmCpu/ArmCpu.cpp'),zap_metadata_sha256=metadata_hash,zap_metadata_bytes=len(metadata),zap_segment_sha256=zap_seg_hash,zap_segment_bytes=len(zap_seg),gmu_firmware_sha256=gmu_fw_hash,gmu_firmware_bytes=len(gmu_fw),sqe_firmware_sha256=sqe_fw_hash,sqe_firmware_bytes=len(sqe_fw),accelerator_abi_sha256=sha(device.parent/'UniXNU/scripts/data/ioaccelerator-base-abi-24A446.json'),object_sha256={p.name:sha(p) for p in objects},archive_sha256=sha(archive),hypervisor_read_instruction_audited=True,hardware_qualified=False),indent=2)+'\n')
++print('SM8250 GPU kit built (default-off; mode=5 service + AGXAccelerator staged)')
+diff --git a/package/display/GpuProblemText.h b/package/display/GpuProblemText.h
+new file mode 100644
+index 0000000..23f1b88
+--- /dev/null
++++ b/package/display/GpuProblemText.h
+@@ -0,0 +1,31 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Bounded diagnostic text from the existing GPU trace ABI; XNU12377.121.6.
++#pragma once
++#include <stdint.h>
++#include <stddef.h>
++#include <string.h>
++
++// Kernel string.h does not expose strstr; scan only our bounded, terminated text.
++inline bool apolloGpuProblemContains(const char *text,const char *needle) {
++ for(;*text;++text){const char *a=text,*b=needle;while(*b && *a==*b){++a;++b;}if(!*b)return true;}
++ return false;
++}
++
++inline bool apolloGpuProblemText(uint32_t event,uint32_t pid,const uint64_t *values,uint32_t count,
++                                char *line,size_t bytes,bool *critical) {
++ if(event!=65 || !values || count<2 || count>12 || !line || bytes<160 || !critical)return false;
++ char text[89];const size_t available=(count-1)*sizeof(uint64_t);
++ const unsigned char *source=reinterpret_cast<const unsigned char *>(values+1);
++ size_t used=0;
++ for(;used<available && source[used];++used)text[used]=source[used]>=32 && source[used]<=126?char(source[used]):'?';
++ text[used]=0;
++ *critical=apolloGpuProblemContains(text,"GPU recovery") || apolloGpuProblemContains(text,"DeviceLost") || apolloGpuProblemContains(text,"MadeBeforeRecovery") || apolloGpuProblemContains(text,"wait fence") ||
++           apolloGpuProblemContains(text,"submit failed") || apolloGpuProblemContains(text,"swap ") || apolloGpuProblemContains(text,"BoFree") || apolloGpuProblemContains(text,"BoMap");
++ snprintf(line,bytes,"Apollo GPU Problem: pid=%u part=%llu %s",pid,(unsigned long long)values[0],text);
++ return true;
++}
++inline bool apolloGpuProblemClaim(unsigned *counter,unsigned limit) {
++ unsigned seen=__atomic_load_n(counter,__ATOMIC_RELAXED);
++ while(seen<limit)if(__atomic_compare_exchange_n(counter,&seen,seen+1,false,__ATOMIC_RELAXED,__ATOMIC_RELAXED))return true;
++ return false;
++}
+diff --git a/package/gpu/A650Service.cpp b/package/gpu/A650Service.cpp
+new file mode 100644
+index 0000000..5ad87bd
+--- /dev/null
++++ b/package/gpu/A650Service.cpp
+@@ -0,0 +1,635 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Persistent SM8250 A650 GPU service + deferred AGXAccelerator registration
++// on XNU12377.121.6. Keeps real Bank 1 GMU, GX power, Bank 0 NativeAdrenoGpuContext,
++// NativeAdrenoRing::selectA650Polled, NativeAdrenoSubmit and NativeAdrenoTimer active.
++#include <IOKit/IOLib.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IOPlatformExpert.h>
++#include <IOKit/IOService.h>
++#include <libkern/c++/OSSymbol.h>
++#include <libkern/OSKextLib.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <mach/kmod.h>
++#include <pexpert/pexpert.h>
++#include "GpuCoreCp.h"
++#include "AdrenoPM4.h"
++#include "NativeAdrenoABI.h"
++#include "NativeAdrenoGpuContext.h"
++#include "NativeAdrenoRing.h"
++#include "NativeAdrenoSubmit.h"
++#include "NativeAdrenoTimer.h"
++
++extern "C" kmod_info_t g_kernel_kmod_info;
++extern "C" void bootlog_stage(const char *);
++extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm, NativeAdrenoSubmit *submit, NativeAdrenoRing *ring,
++    const NativeAdrenoRingClock *clock, const NativeAdrenoTimer *timer, const NativeAdrenoAbiDeviceInfo *info,
++    uint32_t input_bits, uint32_t output_bits);
++extern "C" IOService *native_adreno_published_service(void);
++extern "C" void native_adreno_publish_metal(void);
++extern "C" int boot_log_export_put(uint32_t, uint32_t, uint32_t, const void *, uint32_t) { return -1; }
++extern "C" kern_return_t iokit_physical_descriptor_close_notify(IOMemoryDescriptor *, void (*)(void *), void *) { return KERN_FAILURE; }
++extern "C" volatile uint32_t native_gpu_dcvs[15] = {};
++extern "C" void native_adreno_accelerator_static_init(void) __asm__("__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp") __attribute__((weak));
++extern "C" IOService *native_adreno_accelerator_allocate(void) __attribute__((weak));
++extern "C" unsigned native_adreno_accelerator_instance_size(void) __attribute__((weak));
++extern "C" bool native_adreno_fences(uint32_t *submitted, uint32_t *retired);
++extern "C" {extern volatile uint64_t native_adreno_submit_fault_jobs[8][36];extern volatile uint32_t native_adreno_submit_fault_jobs_count;}
++extern "C" {
++struct NativeAdrenoMetalDiag {
++ uint32_t opens, busy, bad, closes, reports, property_reads, foreign_opens, foreign_type, name_reads, calls, last_selector, last_status, ext_entries, ext_selector, ext_status, ext_in, ext_out, tunnel_calls, probes, sel_bits[8], mb_maps, mb_calls, marks_total, marks[16], chk_macf, chk_res, chk_type, type_pass_lo, type_pass_hi, attach_status, inflight, inflight_since_calls, forced_unmaps;
++ char opener[3][17], reader[3][17], name_reader[17], starter[3][17], report[64], report2[64];
++ uint32_t grants;
++};
++extern NativeAdrenoMetalDiag native_adreno_metal_diag;
++struct NativeAdrenoOpenRecord { char name[20]; uint32_t type, macf, res, attach, foreign; };
++extern NativeAdrenoOpenRecord native_adreno_open_log[8];
++extern volatile uint32_t native_adreno_open_log_count;
++struct NativeAdrenoClientText { char name[20]; char text[64]; };
++extern NativeAdrenoClientText native_adreno_client_text[8];
++extern char native_adreno_metal_rows[48][96];
++extern volatile uint32_t native_adreno_metal_rows_seq;
++extern volatile uint64_t native_adreno_import_diag[10];
++extern volatile uint32_t native_adreno_mount_fail[4];
++extern volatile uint32_t native_adreno_vm_fail[4];
++extern volatile uint32_t native_adreno_table_switches[8];
++extern volatile uint32_t native_adreno_fence_wait[8];
++extern volatile uint64_t native_adreno_ring_first_poison[8];
++extern volatile uint64_t native_adreno_submit_first_poison[8];
++extern volatile uint32_t native_adreno_stall[];
++extern volatile uint32_t native_adreno_stall_hang;
++extern volatile uint32_t native_adreno_stall_fault[];
++extern volatile uint32_t native_adreno_recovery[8];
++extern volatile uint32_t native_adreno_recover_trace[4];
++}
++extern "C" bool native_sm8250_gpu_retain_cx(bool (*)(void *), void *);
++extern "C" bool native_sm8250_gpu_retain_clocks(bool (*)(void *), void *);
++extern "C" volatile uint64_t native_gop_gpu_offers;
++extern "C" volatile uint64_t native_gop_gpu_completions;
++extern "C" volatile uint64_t native_gop_gpu_failures;
++extern "C" volatile uint64_t native_gop_gpu_abandoned;
++extern "C" volatile uint32_t native_legacy_formats[10];
++extern "C" volatile uint32_t native_legacy_swapstat[16];
++
++namespace {
++struct ServiceRingCookie {
++ const sm8250gpu::CoreCpIo *io;
++ bool (*health)(void *);
++ void *healthCookie;
++};
++
++struct ServicePodState {
++ sm8250gpu::CoreCpIo io;
++ const uint8_t *gmuFw;
++ size_t gmuFwBytes;
++ sm8250gpu::SmmuLeaseState *leaseState;
++ sm8250gpu::GxPowerObservation gxObs;
++ sm8250gpu::ZapFullObservation zapObs;
++ NativeAdrenoGmuContextReport ctxReport;
++ ServiceRingCookie ringCookie;
++ NativeAdrenoSubmit *submit;
++ NativeAdrenoAbiDeviceInfo deviceInfo;
++ bool bank0Owned, usedBus, stuck, busHalted;
++ uint32_t rbbmAfterBoot, cpHwFault, cpProtect, rptrAfterBoot;
++ volatile uint32_t state; // 0 = starting, 1 = published, 2 = failed
++};
++
++static ServicePodState svc;
++static NativeAdrenoRing svcRing;
++static NativeAdrenoTimer svcTimer;
++
++void svcLog(const char *msg) { bootlog_stage(msg); }
++void svcVal(const char *name, uint64_t v) {
++ char line[144];
++ snprintf(line, sizeof(line), "Apollo A650 Service: %s=0x%llx", name, (unsigned long long)v);
++ bootlog_stage(line);
++}
++void svcCtxStage(uint32_t step) {
++ char line[112];
++ snprintf(line, sizeof(line), "Apollo A650 Service: context step=%u", step);
++ bootlog_stage(line);
++}
++
++static volatile uint32_t svcWriteFail, svcReadFail, svcHealthFail, svcLastFailReg;
++
++int svcWrite32(void *c, uint32_t reg, uint32_t val) {
++ auto *rc = static_cast<ServiceRingCookie *>(c);
++ if (!rc || !rc->io || reg >= 0x10000u) {
++  __atomic_fetch_add(&svcWriteFail, 1u, __ATOMIC_RELAXED);
++  __atomic_store_n(&svcLastFailReg, reg, __ATOMIC_RELAXED);
++  return -1;
++ }
++ if (!rc->io->writeGpu32(rc->io->cookie, reg * 4u, val)) {
++  __atomic_fetch_add(&svcWriteFail, 1u, __ATOMIC_RELAXED);
++  __atomic_store_n(&svcLastFailReg, reg, __ATOMIC_RELAXED);
++  return -1;
++ }
++ return 0;
++}
++int svcRead32(void *c, uint32_t reg, uint32_t *val) {
++ auto *rc = static_cast<ServiceRingCookie *>(c);
++ if (!rc || !rc->io || !val || reg >= 0x10000u) {
++  __atomic_fetch_add(&svcReadFail, 1u, __ATOMIC_RELAXED);
++  __atomic_store_n(&svcLastFailReg, reg, __ATOMIC_RELAXED);
++  return -1;
++ }
++ if (!rc->io->gxIo.readGpu32(rc->io->gxIo.gmuIo.cookie, reg * 4u, val)) {
++  __atomic_fetch_add(&svcReadFail, 1u, __ATOMIC_RELAXED);
++  __atomic_store_n(&svcLastFailReg, reg, __ATOMIC_RELAXED);
++  return -1;
++ }
++ return 0;
++}
++int svcBarrier(void *) {
++ __asm__ volatile("dsb sy" ::: "memory");
++ return 0;
++}
++int svcHealth(void *c) {
++ auto *rc = static_cast<ServiceRingCookie *>(c);
++ if (rc && rc->health && rc->health(rc->healthCookie)) return 0;
++ __atomic_fetch_add(&svcHealthFail, 1u, __ATOMIC_RELAXED);
++ return -1;
++}
++int svcPublish(void *, const volatile uint32_t *words, size_t bytes) {
++ return NativeAdrenoMaintainOwnedPages(const_cast<uint32_t *>(words), bytes, NativeAdrenoClean) == kIOReturnSuccess ? 0 : -1;
++}
++int svcAcquire(void *, volatile uint32_t *words, size_t bytes) {
++ return NativeAdrenoMaintainOwnedPages(const_cast<uint32_t *>(words), bytes, NativeAdrenoInvalidate) == kIOReturnSuccess ? 0 : -1;
++}
++uint64_t svcNowUs(void *c) {
++ auto *io = static_cast<const sm8250gpu::CoreCpIo *>(c);
++ uint64_t us = 0;
++ if (io && io->gxIo.nowUs) (void)io->gxIo.nowUs(io->gxIo.gmuIo.cookie, &us);
++ return us;
++}
++int svcInitIdle(void *c) {
++ auto *io = static_cast<const sm8250gpu::CoreCpIo *>(c);
++ if (io && io->gxIo.delayUs) io->gxIo.delayUs(io->gxIo.gmuIo.cookie, 100u);
++ return 0;
++}
++int svcWaitIdle(void *) {
++ IOSleep(1);
++ return 0;
++}
++
++void logDiagDeltas() {
++ static unsigned printedFaultJobs;
++ const unsigned faultJobs=__atomic_load_n(&native_adreno_submit_fault_jobs_count,__ATOMIC_ACQUIRE);
++ while(printedFaultJobs<faultJobs && printedFaultJobs<8) {
++  const volatile uint64_t *r=native_adreno_submit_fault_jobs[printedFaultJobs];char text[240];
++  snprintf(text,sizeof(text),"Apollo GPU FaultJob: n=%u f=%llu pid=%llu ctx=%llu va=0x%llx fsr=%llx syn=%llx ttbr=0x%llx bos=%llu exact=%llu",
++   printedFaultJobs,(unsigned long long)r[0],(unsigned long long)r[1],(unsigned long long)r[2],(unsigned long long)r[3],
++   (unsigned long long)r[4],(unsigned long long)r[5],(unsigned long long)r[6],(unsigned long long)r[7],(unsigned long long)r[8]);bootlog_stage(text);
++  snprintf(text,sizeof(text),"Apollo GPU FaultAlias: n=%u maps=%llu handle=%llu candidate=0x%llx base=0x%llx bytes=0x%llx epoch=%llu",
++   printedFaultJobs,(unsigned long long)r[9],(unsigned long long)r[10],(unsigned long long)r[11],
++   (unsigned long long)r[12],(unsigned long long)r[13],(unsigned long long)r[14]);bootlog_stage(text);
++  snprintf(text,sizeof(text),"Apollo GPU FaultVmAlias: n=%u maps=%llu live=%llu handle=%llu candidate=0x%llx base=0x%llx bytes=0x%llx perm=%llx kind=%llu",
++   printedFaultJobs,(unsigned long long)r[15],(unsigned long long)r[16],(unsigned long long)r[17],(unsigned long long)r[18],
++   (unsigned long long)r[19],(unsigned long long)r[20],(unsigned long long)r[21],(unsigned long long)r[22]);bootlog_stage(text);
++  snprintf(text,sizeof(text),"Apollo GPU FaultTables: n=%u status=0x%llx actual=0x%llx upper=0x%llx expected=0x%llx",
++   printedFaultJobs,(unsigned long long)r[23],(unsigned long long)r[24],(unsigned long long)r[25],(unsigned long long)r[6]);bootlog_stage(text);
++  snprintf(text,sizeof(text),"Apollo GPU FaultUnmapped: n=%u exact=%llu aliases=%llu total=%llu seq=%llu handle=%llu",
++   printedFaultJobs,(unsigned long long)r[26],(unsigned long long)r[27],(unsigned long long)r[28],(unsigned long long)r[29],(unsigned long long)r[30]);bootlog_stage(text);
++  snprintf(text,sizeof(text),"Apollo GPU FaultUnmappedMap: n=%u base=0x%llx bytes=0x%llx candidate=0x%llx perm=%llx kind=%llu",
++   printedFaultJobs,(unsigned long long)r[31],(unsigned long long)r[32],(unsigned long long)r[33],(unsigned long long)r[34],(unsigned long long)r[35]);bootlog_stage(text);
++  ++printedFaultJobs;
++ }
++ // Each producer release-publishes one first-failure record. No extra MMIO
++ // is issued here; return PC identifies the actual poison call in this build.
++ static bool ringFirstPrinted,submitFirstPrinted;
++ volatile uint64_t *records[]={native_adreno_ring_first_poison,native_adreno_submit_first_poison};
++ bool *printed[]={&ringFirstPrinted,&submitFirstPrinted};
++ for(unsigned i=0;i<2;++i)if(!*printed[i] && __atomic_load_n(&records[i][0],__ATOMIC_ACQUIRE)==2) {
++  char first[224];
++  snprintf(first,sizeof(first),"Apollo GPU FirstPoison: %s pc=0x%llx data=%llx/%llx/%llx/%llx/%llx/%llx",
++   i?"submit":"ring",(unsigned long long)records[i][1],
++   (unsigned long long)records[i][2],(unsigned long long)records[i][3],
++   (unsigned long long)records[i][4],(unsigned long long)records[i][5],
++   (unsigned long long)records[i][6],(unsigned long long)records[i][7]);
++  bootlog_stage(first);*printed[i]=true;
++ }
++ static uint32_t prevOpens, prevBusy, prevBad, prevNameReads, prevCalls, prevMarks, prevReports, prevForeign;
++ static uint32_t prevOpenCount, prevRowSeq, prevSub, prevRet, prevMountFail, prevVmFail;
++ static uint64_t prevImpCalls, prevImpRefused;
++ static char prevReport[64], prevReport2[64];
++ static char prevClientText[8][64], prevRows[48][96];
++ char line[224];
++ const auto &d = native_adreno_metal_diag;
++ if (d.opens != prevOpens || d.busy != prevBusy || d.bad != prevBad || d.name_reads != prevNameReads ||
++     d.calls != prevCalls || d.marks_total != prevMarks || d.reports != prevReports || d.foreign_opens != prevForeign) {
++  prevOpens = d.opens; prevBusy = d.busy; prevBad = d.bad; prevNameReads = d.name_reads;
++  prevCalls = d.calls; prevMarks = d.marks_total; prevReports = d.reports; prevForeign = d.foreign_opens;
++  snprintf(line, sizeof(line),
++   "Apollo GPU Diag: nread=%u(%s) open=%u busy=%u bad=%u foreign=%u(0x%x) calls=%u sel=%u/0x%x marks=%u grant=%u",
++   d.name_reads, d.name_reader, d.opens, d.busy, d.bad, d.foreign_opens, d.foreign_type,
++   d.calls, d.last_selector, d.last_status, d.marks_total, d.grants);
++  bootlog_stage(line);
++  if (d.marks_total) {
++   snprintf(line, sizeof(line), "Apollo GPU Marks: %x %x %x %x %x %x %x %x",
++    d.marks[0], d.marks[1], d.marks[2], d.marks[3], d.marks[4], d.marks[5], d.marks[6], d.marks[7]);
++   bootlog_stage(line);
++  }
++ }
++ if (strncmp(prevReport, d.report, sizeof(prevReport)) != 0) {
++  memcpy(prevReport, d.report, sizeof(prevReport));
++  snprintf(line, sizeof(line), "Apollo GPU Report1: %.128s", d.report);
++  bootlog_stage(line);
++ }
++ if (strncmp(prevReport2, d.report2, sizeof(prevReport2)) != 0) {
++  memcpy(prevReport2, d.report2, sizeof(prevReport2));
++  snprintf(line, sizeof(line), "Apollo GPU Report2: %.128s", d.report2);
++  bootlog_stage(line);
++ }
++ const uint32_t openCnt = native_adreno_open_log_count;
++ while (prevOpenCount < openCnt && (openCnt - prevOpenCount) <= 8u) {
++  const auto &rec = native_adreno_open_log[prevOpenCount & 7u];
++  snprintf(line, sizeof(line), "Apollo GPU Open[%u]: %.20s type=0x%x macf=%u res=0x%x attach=%u",
++   prevOpenCount, rec.name, rec.type, rec.macf, rec.res, rec.attach);
++  bootlog_stage(line);
++  ++prevOpenCount;
++ }
++ if (openCnt > prevOpenCount) prevOpenCount = openCnt;
++ for (unsigned i = 0; i < 8u; ++i) {
++  if (native_adreno_client_text[i].text[0] &&
++      strncmp(prevClientText[i], native_adreno_client_text[i].text, 64) != 0) {
++   memcpy(prevClientText[i], native_adreno_client_text[i].text, 64);
++   snprintf(line, sizeof(line), "Apollo GPU ClientText[%.20s]: %.64s",
++    native_adreno_client_text[i].name, native_adreno_client_text[i].text);
++   bootlog_stage(line);
++  }
++ }
++ const uint32_t rseq = native_adreno_metal_rows_seq;
++ if (rseq != prevRowSeq) {
++  prevRowSeq = rseq;
++  for (unsigned r = 0; r < 48u; ++r) {
++   if (native_adreno_metal_rows[r][0] && strncmp(prevRows[r], native_adreno_metal_rows[r], 96) != 0) {
++    memcpy(prevRows[r], native_adreno_metal_rows[r], 96);
++    snprintf(line, sizeof(line), "Apollo GPU Row[%u]: %.96s", r, native_adreno_metal_rows[r]);
++    bootlog_stage(line);
++   }
++  }
++ }
++ if (native_adreno_mount_fail[3] != prevMountFail) {
++  prevMountFail = native_adreno_mount_fail[3];
++  snprintf(line, sizeof(line), "Apollo GPU MountFail: why=%u status=0x%x q=0x%x cnt=%u ts6=0x%x ts7=0x%x",
++   native_adreno_mount_fail[0], native_adreno_mount_fail[1], native_adreno_mount_fail[2], native_adreno_mount_fail[3],
++   native_adreno_table_switches[6], native_adreno_table_switches[7]);
++  bootlog_stage(line);
++ }
++ if (native_adreno_vm_fail[0] != prevVmFail) {
++  prevVmFail = native_adreno_vm_fail[0];
++  snprintf(line, sizeof(line), "Apollo GPU VmFail: cnt=%u status=%u line=%u detached=%u",
++   native_adreno_vm_fail[0], native_adreno_vm_fail[1], native_adreno_vm_fail[2], native_adreno_vm_fail[3]);
++  bootlog_stage(line);
++ }
++ {
++  static bool prevRingPoison, prevSubPoison;
++  static uint32_t prevWaitTo, prevHang, prevRecov, prevWf, prevRf, prevHf;
++  const bool ringP = svcRing.poisoned();
++  const bool subP = svc.submit && svc.submit->poisoned();
++  if (ringP != prevRingPoison || subP != prevSubPoison) {
++   prevRingPoison = ringP; prevSubPoison = subP;
++   snprintf(line, sizeof(line), "Apollo GPU Poison: ring=%u submit=%u wf=%u rf=%u hf=%u reg=0x%x",
++    ringP ? 1u : 0u, subP ? 1u : 0u, svcWriteFail, svcReadFail, svcHealthFail, svcLastFailReg);
++   bootlog_stage(line);
++  }
++  const uint32_t wf = svcWriteFail, rf = svcReadFail, hf = svcHealthFail;
++  if (wf != prevWf || rf != prevRf || hf != prevHf) {
++   prevWf = wf; prevRf = rf; prevHf = hf;
++   snprintf(line, sizeof(line), "Apollo GPU MmioFail: wr=%u rd=%u hlth=%u reg=0x%x", wf, rf, hf, svcLastFailReg);
++   bootlog_stage(line);
++  }
++  const uint32_t wto = native_adreno_fence_wait[1];
++  if (wto != prevWaitTo) {
++   prevWaitTo = wto;
++   snprintf(line, sizeof(line), "Apollo GPU FenceWait: calls=%u to=%u f=%u obs=%u last=%u comp=%u noj=%u bad=%u",
++    native_adreno_fence_wait[0], wto, native_adreno_fence_wait[2], native_adreno_fence_wait[3],
++    native_adreno_fence_wait[4], native_adreno_fence_wait[5], native_adreno_fence_wait[6], native_adreno_fence_wait[7]);
++   bootlog_stage(line);
++  }
++  const uint32_t hang = native_adreno_stall_hang, recov = native_adreno_recovery[0];
++  if (hang != prevHang || recov != prevRecov) {
++   prevHang = hang; prevRecov = recov;
++   snprintf(line, sizeof(line), "Apollo GPU Stall: hang=%u rec=%u,%u,%u,%u st=0x%x/0x%x f=%u cnt=%u rtr=%u/%u/%u/%u flt=%u/%u",
++    hang, recov, native_adreno_recovery[1], native_adreno_recovery[2], native_adreno_recovery[3],
++    native_adreno_stall[2], native_adreno_stall[3], native_adreno_stall[0], native_adreno_stall[1],
++    native_adreno_recover_trace[0], native_adreno_recover_trace[1],
++    native_adreno_recover_trace[2], native_adreno_recover_trace[3],
++    native_adreno_stall_fault[0], native_adreno_stall_fault[1]);
++   bootlog_stage(line);
++  }
++ }
++ if (native_adreno_import_diag[0] != prevImpCalls || native_adreno_import_diag[1] != prevImpRefused) {
++  prevImpCalls = native_adreno_import_diag[0]; prevImpRefused = native_adreno_import_diag[1];
++  snprintf(line, sizeof(line), "Apollo GPU Import: calls=%llu refused=%llu st=0x%llx stage=%llu bytes=%llu",
++   (unsigned long long)prevImpCalls, (unsigned long long)prevImpRefused,
++   (unsigned long long)native_adreno_import_diag[2], (unsigned long long)native_adreno_import_diag[3],
++   (unsigned long long)native_adreno_import_diag[4]);
++  bootlog_stage(line);
++ }
++ uint32_t sub = 0, ret = 0;
++ if (native_adreno_fences(&sub, &ret) && (sub != prevSub || ret != prevRet)) {
++  prevSub = sub; prevRet = ret;
++  snprintf(line, sizeof(line), "Apollo GPU Fences: submitted=%u retired=%u", sub, ret);
++  bootlog_stage(line);
++ }
++ static uint64_t prevOffers, prevComp, prevHfail, prevAband;
++ static uint32_t prevSwaps;
++ const uint64_t offers = native_gop_gpu_offers, comp = native_gop_gpu_completions;
++ const uint64_t hfail = native_gop_gpu_failures, aband = native_gop_gpu_abandoned;
++ const uint32_t sw = native_legacy_swapstat[0];
++ const bool swapJump = sw != prevSwaps && (sw < 20u || (sw - prevSwaps) >= 16u);
++ if (offers != prevOffers || comp != prevComp || hfail != prevHfail || aband != prevAband || swapJump) {
++  prevOffers = offers; prevComp = comp; prevHfail = hfail; prevAband = aband; prevSwaps = sw;
++  snprintf(line, sizeof(line),
++   "Apollo GPU Handoff: offers=%llu comp=%llu fail=%llu aband=%llu sw=%u/%u/%u fmt=%u/%u/%u/no=%u:%x",
++   (unsigned long long)offers, (unsigned long long)comp,
++   (unsigned long long)hfail, (unsigned long long)aband,
++   sw, native_legacy_swapstat[7], native_legacy_swapstat[11],
++   native_legacy_formats[0], native_legacy_formats[1], native_legacy_formats[2],
++   native_legacy_formats[3], native_legacy_formats[4]);
++  bootlog_stage(line);
++ }
++}
++
++bool onServiceGxReady(void *, sm8250gpu::GxPowerObservation &,
++                      bool (*checkHealth)(void *), void *healthCookie, bool *retainResources) {
++ const auto &io = svc.io;
++ *retainResources = false;
++ if (!checkHealth || !checkHealth(healthCookie) || !io.setBank0Owned || !io.setBank0Owned(healthCookie, true)) {
++  __atomic_store_n(&svc.state, 2u, __ATOMIC_RELEASE);
++  return false;
++ }
++ svc.bank0Owned = true;
++
++ const ArmSmmu4KStream streams[4] = {{0u, 0u}, {3u, 1u}, {4u, 1024u}, {5u, 1025u}};
++ auto &smmuIo = io.gxIo.gmuIo.leaseIo.smmuIo;
++ for (const auto &st : streams) {
++  if (!io.writeCoreFaultS2cr || !io.writeCoreFaultS2cr(io.cookie, st.slot, sm8250gpu::SmmuS2crFault)) {
++   *retainResources = true;
++   __atomic_store_n(&svc.state, 2u, __ATOMIC_RELEASE);
++   return false;
++  }
++ }
++ ArmSmmu4KStreamResult preCheck{};
++ if (ArmSmmu4KCheckFaultedStreams(&smmuIo, streams, 4u, 0u, &preCheck) != ArmSmmu4KSuccess) {
++  *retainResources = true;
++  __atomic_store_n(&svc.state, 2u, __ATOMIC_RELEASE);
++  return false;
++ }
++
++ NativeAdrenoGpuLayout layout{};
++ layout.iovas[0] = 0x01100000u; layout.bytes[0] = 0x8000u;
++ layout.iovas[1] = 0x01000000u; layout.bytes[1] = GpuRingBytes;
++ layout.iovas[2] = 0x01200000u; layout.bytes[2] = GpuPageBytes;
++ layout.iovas[4] = 0x01300000u; layout.bytes[4] = GpuPageBytes;
++ layout.permissions[1] = layout.permissions[2] = layout.permissions[4] =
++  ArmSmmu4KRead | ArmSmmu4KWrite | ArmSmmu4KPrivileged;
++ IOReturn ctxRes = NativeAdrenoGpuContextBringupConfigured(
++  &smmuIo, 0u, 2u, streams, 4u, &layout, svcCtxStage, &svc.ctxReport);
++ svcVal("context-status", uint32_t(ctxRes));
++ NativeAdrenoGpuContext *context = NativeAdrenoGpuContextObject();
++ const unsigned inBits = NativeAdrenoGpuContextInputBits();
++ if (ctxRes != kIOReturnSuccess || !context || svc.ctxReport.routes_verified != 4u ||
++     inBits <= 32u || inBits > 48u || !checkHealth(healthCookie)) {
++  *retainResources = true;
++  __atomic_store_n(&svc.state, 2u, __ATOMIC_RELEASE);
++  return false;
++ }
++
++ if (sm8250gpu::runZapFullAuth(io.zapIo, io.zapMdt, io.zapMdtBytes, io.zapSeg, io.zapSegBytes,
++                               io.pageSize, false, svc.zapObs) != sm8250gpu::ZapFullPassed ||
++     !svc.zapObs.authenticated || !checkHealth(healthCookie)) {
++  *retainResources = true;
++  __atomic_store_n(&svc.state, 2u, __ATOMIC_RELEASE);
++  return false;
++ }
++
++ auto &sqeMem = const_cast<NativeAdrenoMemory &>(context->buffer(0));
++ auto &ringMem = const_cast<NativeAdrenoMemory &>(context->buffer(1));
++ auto &memptrsMem = const_cast<NativeAdrenoMemory &>(context->buffer(2));
++ auto &scratchMem = const_cast<NativeAdrenoMemory &>(context->buffer(4));
++ if (io.sqeFwBytes <= 8u || io.sqeFwBytes - 4u > 0x8000u || !sqeMem.mapping() ||
++     !ringMem.mapping() || !memptrsMem.mapping() || !scratchMem.mapping()) {
++  *retainResources = true;
++  __atomic_store_n(&svc.state, 2u, __ATOMIC_RELEASE);
++  return false;
++ }
++ memcpy(sqeMem.mapping(), io.sqeFw + 4u, io.sqeFwBytes - 4u);
++ if (sqeMem.publishForDevice(0u, 0x8000u, false, true, NativeAdrenoPhaseWrite) != kIOReturnSuccess) {
++  *retainResources = true;
++  __atomic_store_n(&svc.state, 2u, __ATOMIC_RELEASE);
++  return false;
++ }
++
++ if (!sm8250gpu::initCoreAndStartSqe(io, 0x01100000u, 0x01000000u, 12u | (2u << 8),
++                                      checkHealth, healthCookie, svc.rbbmAfterBoot, svc.cpHwFault,
++                                      svc.cpProtect, svc.rptrAfterBoot, svc.usedBus, svc.stuck)) {
++  goto fail_halt;
++ }
++
++ svc.ringCookie = {&svc.io, checkHealth, healthCookie};
++ {
++  NativeAdrenoRingIo rIo{&svc.ringCookie, svcWrite32, svcRead32, svcBarrier, nullptr, nullptr, svcHealth};
++  NativeAdrenoRingCache rCache{nullptr, svcPublish, svcAcquire};
++  NativeAdrenoRingClock initClock{const_cast<sm8250gpu::CoreCpIo *>(&svc.io), svcNowUs, svcInitIdle};
++  if (svcRing.selectA650Polled() != kIOReturnSuccess ||
++      svcRing.attach(&rIo, &rCache, ringMem.mapping(), GpuRingBytes, 0x01000000u,
++                     memptrsMem.mapping(), GpuPageBytes, 0x01200000u) != kIOReturnSuccess) {
++   svc.stuck = true;
++   goto fail_halt;
++  }
++
++  uint32_t fence = 0u, observed = 0u;
++  uint32_t meInit[9]{};
++  if (AdrenoPM4Type7(0x48u, 8u, &meInit[0]) != AdrenoPM4Success) { svc.stuck = true; goto fail_halt; }
++  meInit[1] = 0x0000002fu; meInit[2] = 0x00000003u; meInit[3] = 0x20000000u;
++  if (svcRing.submit(meInit, 9u, &fence) != kIOReturnSuccess ||
++      svcRing.wait(fence, &initClock, 2000000u, &observed) != NativeAdrenoRingFenceComplete) {
++   svc.stuck = true;
++   goto fail_halt;
++  }
++
++  uint32_t secZero[2]{};
++  if (AdrenoPM4Type7(0x66u, 1u, &secZero[0]) != AdrenoPM4Success ||
++      svcRing.submit(secZero, 2u, &fence) != kIOReturnSuccess ||
++      svcRing.wait(fence, &initClock, 2000000u, &observed) != NativeAdrenoRingFenceComplete) {
++   svc.stuck = true;
++   goto fail_halt;
++  }
++
++  uint32_t kernWrite[4]{};
++  if (AdrenoPM4Type7(0x3du, 3u, &kernWrite[0]) != AdrenoPM4Success) { svc.stuck = true; goto fail_halt; }
++  kernWrite[1] = 0x01300000u; kernWrite[2] = 0u; kernWrite[3] = 0x600dc0deu;
++  if (svcRing.submit(kernWrite, 4u, &fence) != kIOReturnSuccess ||
++      svcRing.wait(fence, &initClock, 2000000u, &observed) != NativeAdrenoRingFenceComplete ||
++      scratchMem.acquireDeviceWrites(0u, GpuPageBytes, NativeAdrenoPhaseComplete) != kIOReturnSuccess ||
++      static_cast<const volatile uint32_t *>(scratchMem.mapping())[0] != 0x600dc0deu) {
++   svc.stuck = true;
++   goto fail_halt;
++  }
++ }
++
++ {
++  const NativeAdrenoTimeIo timeIo{&svc.ringCookie, svcRead32};
++  uint64_t ticks = 0;
++  if (svcTimer.attach(&timeIo, NativeAdrenoTimeCp) != kIOReturnSuccess ||
++      svcTimer.read(&ticks) != kIOReturnSuccess) {
++   svc.stuck = true;
++   goto fail_halt;
++  }
++  svcVal("cp-alwayson-ticks", ticks);
++ }
++
++ svc.submit = new NativeAdrenoSubmit;
++ if (!svc.submit || svc.submit->attach(context->vm(), &svcRing) != kIOReturnSuccess) {
++  svc.stuck = true;
++  goto fail_halt;
++ }
++
++ // Pinned A650 values from SM8250 DTS + Linux a6xx_catalog + hakios.apollo_adreno.c.
++ svc.deviceInfo = {};
++ svc.deviceInfo.chip_id = 0x06050002u;
++ svc.deviceInfo.gmem_bytes = 0x120000u;
++ // A650 uses a zero-based GMEM sampler aperture: Linux v6.12
++ // adreno_get_param(MSM_PARAM_GMEM_BASE), matching hakios.apollo_adreno.c.
++ // Turnip adds this base to GMEM input-attachment and blit descriptors.
++ svc.deviceInfo.gmem_base = 0u;
++ svc.deviceInfo.uche_trap_base = 0x0001fffffffff000ULL;
++ svc.deviceInfo.va_start = GpuClientVaStart;
++ svc.deviceInfo.va_size = (UINT64_C(1) << inBits) - GpuClientVaStart;
++ svc.deviceInfo.highest_bank_bit = 16u;
++ svc.deviceInfo.ubwc_swizzle = 6u;
++ svc.deviceInfo.macrotile_mode = 1u;
++ svc.deviceInfo.ubwc_version = 4u;
++ svc.deviceInfo.flags = NativeAdrenoDeviceClientIova;
++
++ {
++  const NativeAdrenoRingClock waitClock{const_cast<sm8250gpu::CoreCpIo *>(&svc.io), svcNowUs, svcWaitIdle};
++  const IOReturn pub = native_adreno_publish(
++   context->vm(), svc.submit, &svcRing, &waitClock, &svcTimer,
++   &svc.deviceInfo, inBits, svc.ctxReport.output_bits);
++  svcVal("publish-status", uint32_t(pub));
++  if (pub != kIOReturnSuccess) {
++   svc.stuck = true;
++   goto fail_halt;
++  }
++ }
++
++ svcLog("Apollo A650 Service: NativeAdrenoGpu active; holding powered GMU/GX/SMMU lease");
++ native_adreno_publish_metal();
++ __atomic_store_n(&svc.state, 1u, __ATOMIC_RELEASE);
++ for (;;) {
++  logDiagDeltas();
++  IOSleep(500);
++ }
++
++fail_halt:
++ if (svc.usedBus) {
++  svc.busHalted = sm8250gpu::haltCoreBus(io, svc.stuck);
++  if (!svc.busHalted) *retainResources = true;
++ }
++ *retainResources = true;
++ __atomic_store_n(&svc.state, 2u, __ATOMIC_RELEASE);
++ return false;
++}
++
++void onServiceAfterSlumber(void *, sm8250gpu::GxPowerObservation &,
++                           bool (*)(void *), void *, bool *retainResources) {
++ *retainResources = true;
++}
++
++void serviceWorkerThread(void *, wait_result_t) {
++ thread_set_thread_name(current_thread(), "apollo-a650-service");
++ (void)native_sm8250_gpu_retain_cx([](void *) -> bool {
++  return native_sm8250_gpu_retain_clocks([](void *) -> bool {
++   const sm8250gpu::GxReadySession gxSession = {onServiceGxReady, onServiceAfterSlumber, nullptr};
++   return sm8250gpu::runGmuGxPowerSession(svc.io.gxIo, svc.gmuFw, svc.gmuFwBytes, *svc.leaseState, &gxSession, svc.gxObs) == sm8250gpu::GxPowerPassed;
++  }, nullptr);
++ }, nullptr);
++ if (__atomic_load_n(&svc.state, __ATOMIC_ACQUIRE) == 0u) {
++  __atomic_store_n(&svc.state, 2u, __ATOMIC_RELEASE);
++ }
++}
++} // namespace
++
++extern "C" bool native_a650_gpu_service_start(const sm8250gpu::CoreCpIo &io, const uint8_t *gmuFw,
++                                              size_t gmuFwBytes, sm8250gpu::SmmuLeaseState &leaseState) {
++ svc.io = io;
++ svc.gmuFw = gmuFw;
++ svc.gmuFwBytes = gmuFwBytes;
++ svc.leaseState = &leaseState;
++ __atomic_store_n(&svc.state, 0u, __ATOMIC_RELEASE);
++
++ thread_t th = nullptr;
++ if (kernel_thread_start(serviceWorkerThread, nullptr, &th) != KERN_SUCCESS) {
++  return false;
++ }
++ thread_deallocate(th);
++
++ for (unsigned i = 0; i < 500u; ++i) {
++  const uint32_t st = __atomic_load_n(&svc.state, __ATOMIC_ACQUIRE);
++  if (st != 0u) {
++   return st == 1u;
++  }
++  IOSleep(10);
++ }
++ return false;
++}
++
++extern "C" void native_adreno_publish_metal(void) {
++ static bool attempted = false;
++ if (!native_adreno_published_service()) return;
++ if (__atomic_exchange_n(&attempted, true, __ATOMIC_ACQ_REL)) return;
++ if (!native_adreno_accelerator_static_init || !native_adreno_accelerator_allocate ||
++     !native_adreno_accelerator_instance_size) {
++  svcLog("Apollo A650 Metal: accelerator class symbols missing");
++  return;
++ }
++
++ const OSReturn kext = OSKextLoadKextWithIdentifier("com.apple.iokit.IOGPUFamily");
++ svcVal("iogpu-kext-load", uint32_t(kext));
++ if (kext != kOSReturnSuccess) return;
++
++ const OSSymbol *baseSym = OSSymbol::withCString("IOAcceleratorES");
++ const OSMetaClass *parent = baseSym ? OSMetaClass::getMetaClassWithName(baseSym) : nullptr;
++ OSSafeReleaseNULL(baseSym);
++ if (!parent || parent->getClassSize() != 136u) {
++  svcLog("Apollo A650 Metal: IOAcceleratorES base absent or wrong size");
++  return;
++ }
++
++ void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
++ if (!handle) {
++  svcLog("Apollo A650 Metal: preModLoad unavailable");
++  return;
++ }
++ native_adreno_accelerator_static_init();
++ const OSReturn mod = OSMetaClass::postModLoad(handle);
++ svcVal("agx-postmodload", uint32_t(mod));
++ if (mod != kOSReturnSuccess) return;
++ if (native_adreno_accelerator_instance_size() != 136u) {
++  svcLog("Apollo A650 Metal: AGXAccelerator size mismatch");
++  return;
++ }
++
++ IOService *accelerator = native_adreno_accelerator_allocate();
++ if (!accelerator || !accelerator->init()) {
++  if (accelerator) accelerator->release();
++  svcLog("Apollo A650 Metal: AGXAccelerator init failed");
++  return;
++ }
++ accelerator->setProperty("MetalPluginName", "NativeAdrenoMetal");
++ accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
++ accelerator->setProperty("NativeSandboxGrantProcess", "*");
++
++ IOService *parentSvc = native_adreno_published_service();
++ if (!parentSvc) parentSvc = IOService::getPlatform();
++ if (!accelerator->attach(parentSvc)) {
++  accelerator->release();
++  svcLog("Apollo A650 Metal: attach refused");
++  return;
++ }
++ accelerator->registerService();
++ svcLog("Apollo A650 Metal: registered AGXAccelerator (NativeAdrenoMetal)");
++}
+diff --git a/scripts/analyze-apollo-boot.py b/scripts/analyze-apollo-boot.py
+new file mode 100644
+index 0000000..0b8f51a
+--- /dev/null
++++ b/scripts/analyze-apollo-boot.py
+@@ -0,0 +1,74 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++"""Summarize measured boot milestones and graphics errors without printing boot arguments."""
++import argparse,hashlib,json,re
++from pathlib import Path
++parser=argparse.ArgumentParser(description=__doc__)
++parser.add_argument('log',type=Path);parser.add_argument('--output',type=Path)
++a=parser.parse_args();raw=a.log.read_bytes();lines=raw.decode(errors='replace').splitlines()
++# Exclude the kernel command line, which may hold private identifiers.
++lines=[s for s in lines if 'command line:' not in s and 'boot-args' not in s]
++patterns={'launchd':'launchd[1] exec process signature enter','ram_data_mount':'Apollo RAM Data: mount result=0','springboard_exec':r'SpringBoard\[\d+\] exec process signature enter','display_open':'user client requested by backboardd','first_surface':'Apollo display: surface','first_gpu_present':'GPU handoff presentation result=0','first_device_lost':'DeviceLost','first_presenter_failure':'GPU handoff fallback','first_gpu_stall':'Apollo GPU Stall:','first_health_failure':'Apollo GPU Health:'}
++r={'log_sha256':hashlib.sha256(raw).hexdigest(),'bytes':len(raw),'milestones_seconds':{},'errors':{},'last':{}}
++for name,pattern in patterns.items():
++ for line in lines:
++  if (re.search(pattern,line) if name=='springboard_exec' else pattern in line):
++   m=re.search(r'\[(\d+\.\d+)\]',line)
++   if m:r['milestones_seconds'][name]=float(m[1]);break
++for name,p in {'health':'Apollo GPU Health:','health_read':'Apollo GPU HealthRead:','poison':'Apollo GPU FirstPoison:','poison_state':'Apollo GPU Poison:','mmio':'Apollo GPU MmioFail:','vm_fail':'Apollo GPU VmFail:','device_lost':'DeviceLost','presenter_failure':'GPU handoff fallback','jetsam':'jetsam_reason'}.items():
++ rows=[s for s in lines if p in s];r['errors'][name]={'count':len(rows),'records':rows[:4]}
++for name,p in {'fences':'Apollo GPU Fences:','presenter':'Apollo GPU Handoff:','cpu_copy':'Apollo display: fmts=','stall':'Apollo GPU Stall:'}.items():
++ rows=[s for s in lines if p in s]
++ if rows:r['last'][name]=rows[-1]
++r['color_probe_samples']=[]
++r['compositor_restart_requests']=[]
++r['ui_exec_entries']=[]
++presenter_samples = []
++last_retirement = None
++longest_retirement_gap = None
++for line in lines:
++ stamp=re.search(r'\[(\d+\.\d+)\]',line)
++ if stamp:
++  seconds = float(stamp[1])
++  handoff = re.search(r'Apollo GPU Handoff: offers=(\d+) comp=(\d+) fail=(\d+)', line)
++  if handoff:
++   offers, completed, failed = map(int, handoff.groups())
++   presenter_samples.append(dict(seconds=seconds, offers=offers, completed=completed, failed=failed))
++  fences = re.search(r'Apollo GPU Fences: submitted=(\d+) retired=(\d+)', line)
++  if fences:
++   submitted, retired = map(int, fences.groups())
++   if last_retirement is None or retired > last_retirement[1]:
++    if last_retirement and last_retirement[1] == last_retirement[2]:
++     previous_seconds, previous_retired, _ = last_retirement
++     gap = seconds - previous_seconds
++     if longest_retirement_gap is None or gap > longest_retirement_gap['duration_seconds']:
++      longest_retirement_gap = dict(start_seconds=previous_seconds, end_seconds=seconds,
++                                    duration_seconds=round(gap, 3), retired_before=previous_retired)
++    last_retirement = (seconds, retired, submitted)
++ request=re.search(r'Apollo GPU Problem: pid=(\d+) part=0 native-metal: GPU recovery count=(\d+) context-lost=(\d+)',line)
++ if request and stamp:
++  # This is a request, not evidence that SIGTERM or launchd's restart completed.
++  r['compositor_restart_requests'].append({'seconds':float(stamp[1]),'pid':int(request[1]),
++   'completed_vk_recoveries':int(request[2]),'legacy_context_loss':bool(int(request[3]))})
++ entry=re.search(r'(SpringBoard|backboardd)\[(\d+)\] exec process signature enter',line)
++ if entry and stamp:r['ui_exec_entries'].append({'seconds':float(stamp[1]),'process':entry[1],'pid':int(entry[2])})
++ m=re.search(r'swap (dev|host)([sg]) A([0-9a-f]{6}) B([0-9a-f]{6}) C([0-9a-f]{6}) D([0-9a-f]{6}) p(\d+) e(-?\d+)',line)
++ if m:
++  colors=list(m.group(3,4,5,6));error=int(m[8])
++  r['color_probe_samples'].append({'memory':m[1],'mode':m[2],'colors':colors,'pitch':int(m[7]),'error':error,
++    'sampled_region_colors_match':error==0 and colors==['3366cc','0a141e','1e1e1e','cccccc']})
++if longest_retirement_gap is not None:
++ r['longest_gpu_retirement_observation_gap_starting_idle'] = longest_retirement_gap
++r['presenter_after_restart_request'] = []
++for request in r['compositor_restart_requests']:
++ seconds = request['seconds']
++ before = next((sample for sample in reversed(presenter_samples) if sample['seconds'] < seconds), None)
++ after = [sample for sample in presenter_samples if sample['seconds'] >= seconds]
++ if before and after:
++  next_completion = next((sample for sample in after if sample['completed'] > before['completed']), None)
++  r['presenter_after_restart_request'].append(dict(request_seconds=seconds, last_sample_before=before,
++                                                 first_higher_completion_sample=next_completion,
++                                                 final_sample=after[-1]))
++value=json.dumps(r,indent=2)+'\n'
++if a.output:a.output.write_text(value)
++else:print(value,end='')
+diff --git a/scripts/check-display-requested-state.py b/scripts/check-display-requested-state.py
+new file mode 100644
+index 0000000..4ad5927
+--- /dev/null
++++ b/scripts/check-display-requested-state.py
+@@ -0,0 +1,45 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++"""Check the actual staged announcement and generated ABI, without GPU hardware."""
++from pathlib import Path
++import re
++import subprocess
++import tempfile
++import sys
++
++tree = Path(sys.argv[1]) if len(sys.argv)>1 else Path(__file__).resolve().parents[2]/'UniXNU/out/apollo/ios-27.0.1-24A446/apollo/tree'
++output=tree/'build/native-legacy-display'
++source=(output/'NativeLegacyDisplay.cpp').read_text()
++header=(output/'OriginalLegacyFramebufferABI.h').read_text()
++request=re.search(r'struct OriginalLegacyStateRequest \{[^}]+\};',header)
++method=re.search(r'    void announcePoweredByFirmware\(\) \{.*?^    \}',source,re.S|re.M)
++assert request and method, 'Generated ABI or firmware announcement missing'
++harness = '#include <cstdint>\n#include <cstddef>\n#include <cassert>\n' + request.group(0) + r'''
++static_assert(offsetof(OriginalLegacyStateRequest,requested)==4);
++static_assert(offsetof(OriginalLegacyStateRequest,skipPowered)==8);
++static_assert(offsetof(OriginalLegacyStateRequest,powered)==12);
++static_assert(offsetof(OriginalLegacyStateRequest,changed)==16);
++struct Display {
++ OriginalLegacyStateRequest seen{}; bool force=true; unsigned calls=0;
++ void applyStateRequest(OriginalLegacyStateRequest *r,bool f){seen=*r;force=f;++calls;}
++''' + method.group(0) + r'''
++};
++#undef assert
++#define assert(x) do {if (!(x)) return 1;} while(0)
++int main(){Display d;d.announcePoweredByFirmware();
++ assert(d.calls==1 && !d.force);
++ assert(d.seen.skipRequested==0 && d.seen.requested==1);
++ assert(d.seen.skipPowered==0 && d.seen.powered==1 && d.seen.changed==1);
++}
++'''
++with tempfile.TemporaryDirectory(prefix='apollo-state-check-') as tmp:
++    cpp=Path(tmp)/'check.cpp'; exe=Path(tmp)/'check'
++    cpp.write_text(harness)
++    subprocess.run(['c++','-std=c++17','-Wall','-Wextra','-Werror',str(cpp),'-o',str(exe)],check=True)
++    subprocess.run([str(exe)],check=True)
++    old=harness.replace('request={0,1,0,1,1,{}};', 'request={1,0,0,1,1,{}};')
++    assert old != harness, 'Expected staged correction missing'
++    cpp.write_text(old)
++    subprocess.run(['c++','-std=c++17','-Wall','-Wextra','-Werror',str(cpp),'-o',str(exe)],check=True)
++    assert subprocess.run([str(exe)]).returncode==1, 'Original skipped-request regression was not detected'
++print('PASS: compiled staged announcement sets requested and powered through the pinned ABI')
+diff --git a/scripts/check-gpu-problem-text.py b/scripts/check-gpu-problem-text.py
+new file mode 100644
+index 0000000..f60ea13
+--- /dev/null
++++ b/scripts/check-gpu-problem-text.py
+@@ -0,0 +1,39 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++"""Exercise the actual bounded GPU-problem formatter and budgets."""
++from pathlib import Path
++import subprocess,tempfile,os
++header=Path(__file__).resolve().parents[1]/'package/display/GpuProblemText.h'
++recovery=header.parents[3]/'UniXNU/drivers/AdrenoMetal/RenderServerRecovery.h'
++with tempfile.TemporaryDirectory(prefix='apollo-problem-text-') as tmp:
++ src=Path(tmp)/'check.cpp';exe=Path(tmp)/'check'
++ src.write_text('#include <cstdio>\n#include <cassert>\n#include <string>\n#include "'+str(recovery)+'"\n#include "'+str(header)+'"\n'+r"""
++int main(){uint64_t value[12]={};char out[200];bool critical=false;
++ assert(!apolloGpuProblemText(65,1,nullptr,12,out,sizeof out,&critical));
++ assert(!apolloGpuProblemText(64,1,value,12,out,sizeof out,&critical));
++ assert(!apolloGpuProblemText(65,1,value,1,out,sizeof out,&critical));
++ assert(!apolloGpuProblemText(65,1,value,13,out,sizeof out,&critical));
++ memset(value+1,'X',88);value[0]=1;
++ assert(apolloGpuProblemText(65,123,value,12,out,sizeof out,&critical));
++ assert(strlen(strchr(out,'X'))==88 && strstr(out,"pid=123 part=1") && !critical);
++ memcpy(value+1,"DeviceLost\n",12);
++ assert(apolloGpuProblemText(65,2,value,12,out,sizeof out,&critical));
++ assert(critical && !strchr(out,'\n') && strstr(out,"DeviceLost?"));
++ memset(value,0,sizeof value);memcpy(value+1,"swap hostg",11);
++ assert(apolloGpuProblemText(65,2,value,12,out,sizeof out,&critical) && critical);
++ memset(value,0,sizeof value);memcpy(value+1,"GPU recovery detail[0]: generation 1",36);
++ assert(apolloGpuProblemText(65,2,value,12,out,sizeof out,&critical) && critical);
++ unsigned details=0;const std::string notice(1024,'x');
++ nativeRenderRecoveryNoticeLines(notice.c_str(),[&](const char *line){
++  assert(strlen(line)<=88);memset(value,0,sizeof value);memcpy(value+1,line,strlen(line));
++  assert(apolloGpuProblemText(65,48,value,12,out,sizeof out,&critical) && critical);
++  assert(strstr(out,line) && apolloGpuProblemClaim(&details,128));
++ });
++ assert(details==26);
++ unsigned counter=0;for(unsigned i=0;i<128;++i)assert(apolloGpuProblemClaim(&counter,128));
++ assert(!apolloGpuProblemClaim(&counter,128) && counter==128);
++}
++""")
++ subprocess.run(['clang++','-std=c++17','-Wall','-Wextra','-Werror','-fsanitize=address,undefined',str(src),'-o',str(exe)],check=True)
++ subprocess.run([str(exe)],env=dict(os.environ,ASAN_OPTIONS='detect_leaks=0'),check=True)
++print('PASS: actual GPU text bounds, sanitization, multipart labels and saturating diagnostic budget')
+diff --git a/package/touch/ApolloTouchBoardProbe.cpp b/package/touch/ApolloTouchBoardProbe.cpp
+new file mode 100644
+index 0000000..aaf634b
+--- /dev/null
++++ b/package/touch/ApolloTouchBoardProbe.cpp
+@@ -0,0 +1,65 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include <IOKit/IOLib.h>
++#include <pexpert/pexpert.h>
++
++extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern "C" void bootlog_stage(const char *);
++
++namespace {
++constexpr vm_offset_t GccQupBranches = 0x117000;
++constexpr vm_offset_t GccBranchVotes = 0x152000;
++constexpr vm_offset_t TouchSpi = 0x990000;
++constexpr vm_offset_t TlmmSpiPins = 0x0f908000;
++constexpr vm_offset_t TlmmResetAndIrq = 0x0f526000;
++constexpr vm_offset_t TlmmPossibleVddio = 0x0f545000;
++
++uint32_t read32(vm_offset_t base, unsigned offset)
++{
++    return *reinterpret_cast<volatile uint32_t *>(base + offset);
++}
++}
++
++extern "C" void apollo_touch_board_probe(void)
++{
++    unsigned enabled = 0;
++    if (!PE_parse_boot_argn("apollo-touch-probe", &enabled, sizeof(enabled)) || enabled != 1)
++        return;
++
++    static bool sampled;
++    if (__atomic_exchange_n(&sampled, true, __ATOMIC_ACQ_REL))
++        return;
++
++    // Android DT confirms SE4, SPI pins 8–11 and GPIOs 38/39. Register
++    // banks and the possible GPIO69 enable come from the HakiOS Apollo driver.
++    vm_offset_t spiPins = ml_io_map(TlmmSpiPins, 0x4000);
++    vm_offset_t touchPins = ml_io_map(TlmmResetAndIrq, 0x2000);
++    vm_offset_t enablePin = ml_io_map(TlmmPossibleVddio, 0x1000);
++    vm_offset_t gcc = ml_io_map(GccQupBranches, 0x1000);
++    vm_offset_t votes = ml_io_map(GccBranchVotes, 0x1000);
++    if (!spiPins || !touchPins || !enablePin || !gcc || !votes) {
++        bootlog_stage("Apollo touch probe: MMIO mapping unavailable");
++        return;
++    }
++
++    char line[192];
++    snprintf(line, sizeof(line), "Apollo touch probe: pins8-11=%x/%x/%x/%x reset=%x/%x irq=%x/%x gpio69=%x/%x",
++             read32(spiPins, 0), read32(spiPins, 0x1000), read32(spiPins, 0x2000), read32(spiPins, 0x3000),
++             read32(touchPins, 0), read32(touchPins, 4), read32(touchPins, 0x1000), read32(touchPins, 0x1004),
++             read32(enablePin, 0), read32(enablePin, 4));
++    bootlog_stage(line);
++
++    uint32_t mAhb = read32(gcc, 4), sAhb = read32(gcc, 8), engine = read32(gcc, 0x4cc);
++    snprintf(line, sizeof(line), "Apollo touch probe: clocks m=%x s=%x se=%x vote=%x rcg=%x dfsr=%x",
++             mAhb, sAhb, engine, read32(votes, 8), read32(gcc, 0x4d4), read32(gcc, 0x4e4));
++    bootlog_stage(line);
++    if ((mAhb | sAhb | engine) & 0x80000000u)
++        return;
++
++    // Avoid accessing the serial engine while any branch reports clock off.
++    vm_offset_t se = ml_io_map(TouchSpi, 0x1000);
++    if (!se)
++        return;
++    snprintf(line, sizeof(line), "Apollo touch probe: geni fw=%x fifo=%x state=%x geometry=%x",
++             read32(se, 0x68), read32(se, 0x64), read32(se, 0x40), read32(se, 0xe24));
++    bootlog_stage(line);
++}
+diff --git a/package/touch/ApolloTouchHid.cpp b/package/touch/ApolloTouchHid.cpp
+new file mode 100644
+index 0000000..9db8254
+--- /dev/null
++++ b/package/touch/ApolloTouchHid.cpp
+@@ -0,0 +1,114 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include "ApolloTouchHidReport.h"
++
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <IOKit/IOWorkLoop.h>
++#include <IOKit/hid/IOHIDDevice.h>
++
++// HID Digitizers usage page, Finger logical collection. Wire format matches
++// ApolloTouchHidReport.h: flags, contact ID, then two little-endian axes.
++#define APOLLO_FINGER \
++    0x09,0x22,0xa1,0x02, \
++    0x09,0x42,0x09,0x47,0x15,0x00,0x25,0x01,0x75,0x01,0x95,0x02,0x81,0x02, \
++    0x75,0x06,0x95,0x01,0x81,0x03, \
++    0x09,0x51,0x15,0x00,0x25,0x0a,0x75,0x08,0x95,0x01,0x81,0x02, \
++    0x05,0x01,0x09,0x30,0x09,0x31,0x15,0x00,0x26,0xff,0x7f,0x75,0x10,0x95,0x02,0x81,0x02, \
++    0x05,0x0d,0xc0,
++
++static constexpr uint8_t descriptor[] = {
++    0x05,0x0d,0x09,0x04,0xa1,0x01,0x85,ApolloTouchHidReportId,
++    APOLLO_FINGER APOLLO_FINGER APOLLO_FINGER APOLLO_FINGER APOLLO_FINGER
++    APOLLO_FINGER APOLLO_FINGER APOLLO_FINGER APOLLO_FINGER APOLLO_FINGER
++    0x09,0x54,0x15,0x00,0x25,0x0a,0x75,0x08,0x95,0x01,0x81,0x02,0xc0,
++};
++#undef APOLLO_FINGER
++
++class ApolloTouchHid final : public IOHIDDevice {
++    OSDeclareDefaultStructors(ApolloTouchHid)
++    IOWorkLoop *inputLoop = nullptr;
++    ApolloTouchFrame previous{};
++    bool online = false;
++
++    static IOReturn send(OSObject *owner, void *arg, void *, void *, void *)
++    {
++        auto *self = static_cast<ApolloTouchHid *>(owner);
++        if (!self->online)
++            return kIOReturnNotReady;
++        auto &frame = *static_cast<const ApolloTouchFrame *>(arg);
++        uint8_t report[ApolloTouchHidReportBytes];
++        if (!apolloTouchEncodeHid(&self->previous, &frame, report))
++            return kIOReturnSuccess;
++        auto *buffer = IOBufferMemoryDescriptor::withBytes(report, sizeof(report), kIODirectionNone);
++        if (!buffer)
++            return kIOReturnNoMemory;
++        IOReturn result = self->handleReport(buffer, kIOHIDReportTypeInput, 0);
++        buffer->release();
++        if (result == kIOReturnSuccess)
++            self->previous = frame;
++        return result;
++    }
++
++    static IOReturn stopReports(OSObject *owner, void *, void *, void *, void *)
++    {
++        auto *self = static_cast<ApolloTouchHid *>(owner);
++        ApolloTouchFrame released{};
++        (void)send(owner, &released, nullptr, nullptr, nullptr);
++        self->online = false;
++        self->previous = {};
++        return kIOReturnSuccess;
++    }
++
++public:
++    IOWorkLoop *getWorkLoop() const override { return inputLoop; }
++    OSString *newTransportString() const override { return OSString::withCString("SPI"); }
++    OSString *newProductString() const override { return OSString::withCString("Apollo Touchscreen"); }
++
++    IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override
++    {
++        if (!out)
++            return kIOReturnBadArgument;
++        *out = IOBufferMemoryDescriptor::withBytes(descriptor, sizeof(descriptor), kIODirectionNone);
++        return *out ? kIOReturnSuccess : kIOReturnNoMemory;
++    }
++
++    bool start(IOService *provider) override
++    {
++        if (inputLoop || !(inputLoop = IOWorkLoop::workLoop()))
++            return false;
++        if (!setProperty("HIDDefaultBehavior", true) || !setProperty("Built-In", true) ||
++            !setProperty("DisplayIntegrated", true) || !setProperty("DigitizerCollectionDispatch", true) ||
++            !IOHIDDevice::start(provider)) {
++            OSSafeReleaseNULL(inputLoop);
++            return false;
++        }
++        online = true;
++        return true;
++    }
++
++    void stop(IOService *provider) override
++    {
++        if (inputLoop)
++            (void)inputLoop->runAction(&ApolloTouchHid::stopReports, this);
++        IOHIDDevice::stop(provider);
++    }
++
++    void free() override
++    {
++        OSSafeReleaseNULL(inputLoop);
++        IOHIDDevice::free();
++    }
++
++    // The producer keeps the service retained and submits from a thread.
++    IOReturn submit(ApolloTouchFrame frame)
++    {
++        return inputLoop ? inputLoop->runAction(&ApolloTouchHid::send, this, &frame) : kIOReturnNotReady;
++    }
++};
++
++OSDefineMetaClassAndStructors(ApolloTouchHid, IOHIDDevice)
++extern "C" IOService *apolloTouchHidAllocate(void) { return new ApolloTouchHid; }
++extern "C" IOReturn apolloTouchHidSubmit(IOService *service, const ApolloTouchFrame *frame)
++{
++    auto *touch = OSDynamicCast(ApolloTouchHid, service);
++    return touch && frame ? touch->submit(*frame) : kIOReturnBadArgument;
++}
+diff --git a/package/touch/ApolloTouchHidReport.h b/package/touch/ApolloTouchHidReport.h
+new file mode 100644
+index 0000000..c849535
+--- /dev/null
++++ b/package/touch/ApolloTouchHidReport.h
+@@ -0,0 +1,42 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++
++#include "ApolloTouchReport.h"
++
++enum { ApolloTouchHidReportId = 3, ApolloTouchHidReportBytes = 2 + ApolloTouchSlots * 6 };
++
++// Wire format for an ordinary HID touchscreen application collection:
++// report ID, ten six-byte finger records, contact count. Each finger carries
++// tip/valid, ID and little-endian X/Y in the logical range 0..32767.
++static inline unsigned apolloTouchEncodeHid(const struct ApolloTouchFrame *previous,
++                                           const struct ApolloTouchFrame *current,
++                                           uint8_t report[ApolloTouchHidReportBytes])
++{
++    for (unsigned i = 0; i < ApolloTouchHidReportBytes; ++i)
++        report[i] = 0;
++    report[0] = ApolloTouchHidReportId;
++
++    unsigned count = 0;
++    for (unsigned phase = 0; phase < 2; ++phase) {
++        unsigned tip = phase == 0;
++        for (unsigned i = 0; i < ApolloTouchSlots; ++i) {
++            const unsigned bit = 1u << i;
++            const unsigned down = (current->active & bit) != 0;
++            if (down != tip || (!tip && !(previous->active & bit)))
++                continue;
++
++            const struct ApolloTouchContact *contact =
++                tip ? &current->contacts[i] : &previous->contacts[i];
++            unsigned x = contact->x >> 1, y = contact->y >> 1;
++            uint8_t *finger = report + 1 + count++ * 6;
++            finger[0] = 2 | tip;
++            finger[1] = i + 1;
++            finger[2] = (uint8_t)x;
++            finger[3] = (uint8_t)(x >> 8);
++            finger[4] = (uint8_t)y;
++            finger[5] = (uint8_t)(y >> 8);
++        }
++    }
++    report[ApolloTouchHidReportBytes - 1] = count;
++    return count;
++}
+diff --git a/package/touch/ApolloTouchReport.h b/package/touch/ApolloTouchReport.h
+new file mode 100644
+index 0000000..4dd7cd0
+--- /dev/null
++++ b/package/touch/ApolloTouchReport.h
+@@ -0,0 +1,69 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++
++#include <stddef.h>
++#include <stdint.h>
++
++enum { ApolloTouchSlots = 10, ApolloTouchReportBytes = 66 };
++
++struct ApolloTouchContact {
++    uint16_t x;
++    uint16_t y;
++};
++
++struct ApolloTouchFrame {
++    uint16_t active;
++    struct ApolloTouchContact contacts[ApolloTouchSlots];
++};
++
++enum ApolloTouchReportStatus {
++    ApolloTouchInvalid,
++    ApolloTouchWatchdog,
++    ApolloTouchEsd,
++    ApolloTouchValid,
++};
++
++// Decode the payload after the GENI SPI address and dummy byte. Slot i
++// represents controller ID i+1. An absent slot in a valid frame is released.
++// A refused frame leaves the previous frame intact.
++static inline enum ApolloTouchReportStatus
++apolloTouchDecode(const uint8_t *report, size_t bytes, uint16_t maxX,
++                  uint16_t maxY, struct ApolloTouchFrame *frame)
++{
++    if (!report || !frame || bytes != ApolloTouchReportBytes || !maxX || !maxY)
++        return ApolloTouchInvalid;
++
++    unsigned watchdog = 1, esd = 1;
++    for (unsigned i = 0; i < 6; ++i) {
++        watchdog &= report[i] == 0xfd || report[i] == 0xfe;
++        esd &= report[i] == 0x77;
++    }
++    if (watchdog)
++        return ApolloTouchWatchdog;
++    if (esd)
++        return ApolloTouchEsd;
++    if (report[0] == 0xff && report[1] == 0xff)
++        return ApolloTouchInvalid;
++
++    struct ApolloTouchFrame next = {0, {{0, 0}}};
++    for (unsigned i = 0; i < ApolloTouchSlots; ++i) {
++        const uint8_t *slot = report + i * 6;
++        unsigned id = slot[0] >> 3;
++        unsigned status = slot[0] & 7;
++        if (!id || id > ApolloTouchSlots || (status != 1 && status != 2))
++            continue;
++
++        unsigned x = ((unsigned)slot[1] << 4) | (slot[3] >> 4);
++        unsigned y = ((unsigned)slot[2] << 4) | (slot[3] & 15);
++        unsigned bit = 1u << (id - 1);
++        if (x > maxX || y > maxY || (next.active & bit))
++            return ApolloTouchInvalid;
++
++        next.active |= bit;
++        next.contacts[id - 1].x = (uint32_t)x * UINT16_MAX / maxX;
++        next.contacts[id - 1].y = (uint32_t)y * UINT16_MAX / maxY;
++    }
++
++    *frame = next;
++    return ApolloTouchValid;
++}
+diff --git a/package/touch/ApolloTouchWire.c b/package/touch/ApolloTouchWire.c
+new file mode 100644
+index 0000000..f1434e8
+--- /dev/null
++++ b/package/touch/ApolloTouchWire.c
+@@ -0,0 +1,178 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include "ApolloTouchWire.h"
++#include "GeniSpi.h"
++
++#include <string.h>
++
++// HakiOS Apollo reference, bsd/dev/hakios.apollo_touch.c.
++enum { EventPage = 0x22d00, FirmwareInfoOffset = 0x78, FirmwareInfoBytes = 17 };
++
++static int selectPage(struct geni_spi *spi, uint32_t address)
++{
++    uint8_t page[] = {0xff, (uint8_t)(address >> 15), (uint8_t)(address >> 7)};
++    uint8_t ignored[sizeof(page)];
++    return geni_spi_transfer(spi, page, ignored, sizeof(page), 0);
++}
++
++static int readEvent(struct geni_spi *spi, uint32_t address, uint8_t *payload, size_t length)
++{
++    int result = selectPage(spi, address);
++    if (result)
++        return result;
++
++    // Full-duplex read: the first two receive bytes are framing.
++    uint8_t tx[ApolloTouchReportBytes + 2] = {(uint8_t)(address & 0x7f)};
++    uint8_t rx[sizeof(tx)];
++    result = geni_spi_transfer(spi, tx, rx, length + 2, 0);
++    if (!result)
++        memcpy(payload, rx + 2, length);
++    return result;
++}
++
++int apolloTouchReadGeometry(struct geni_spi *spi, struct ApolloTouchGeometry *geometry)
++{
++    if (!spi || !geometry)
++        return GENI_ERR_PARAM;
++
++    uint8_t info[FirmwareInfoBytes];
++    int result = readEvent(spi, EventPage | FirmwareInfoOffset, info, sizeof(info));
++    if (result)
++        return result;
++
++    struct ApolloTouchGeometry next = {
++        (uint16_t)((info[4] << 8) | info[5]),
++        (uint16_t)((info[6] << 8) | info[7]),
++    };
++    if (info[0] + info[1] != 255 || !next.maxX || !next.maxY)
++        return GENI_ERR_PROTO;
++    *geometry = next;
++    return 0;
++}
++
++int apolloTouchReadFrame(struct geni_spi *spi, const struct ApolloTouchGeometry *geometry,
++                         struct ApolloTouchFrame *frame, enum ApolloTouchReportStatus *status)
++{
++    if (!spi || !geometry || !frame || !status || !geometry->maxX || !geometry->maxY)
++        return GENI_ERR_PARAM;
++
++    uint8_t report[ApolloTouchReportBytes];
++    int result = readEvent(spi, EventPage, report, sizeof(report));
++    if (!result)
++        *status = apolloTouchDecode(report, sizeof(report), geometry->maxX, geometry->maxY, frame);
++    return result;
++}
++
++// Apollo's j3s image uses a 0x100-byte table with no DLM overlays. Its two
++// boot CRC banks take the length field as stored, while the upload uses size+1.
++struct Section {
++    uint32_t offset, address, size, crc;
++};
++
++static uint32_t readLe32(const uint8_t *p)
++{
++    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
++           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static int writeBytes(struct geni_spi *spi, uint32_t address,
++                      const uint8_t *data, size_t length)
++{
++    uint8_t tx[1025];
++    while (length) {
++        size_t chunk = length < sizeof(tx) - 1 ? length : sizeof(tx) - 1;
++        int result = selectPage(spi, address);
++        if (result)
++            return result;
++        tx[0] = (uint8_t)((address & 0x7f) | 0x80);
++        memcpy(tx + 1, data, chunk);
++        result = geni_spi_transfer(spi, tx, NULL, chunk + 1, 0);
++        if (result)
++            return result;
++        address += chunk;
++        data += chunk;
++        length -= chunk;
++    }
++    return 0;
++}
++
++static int writeRegister(struct geni_spi *spi, uint32_t address, uint32_t value, size_t length)
++{
++    uint8_t data[] = {(uint8_t)value, (uint8_t)(value >> 8),
++                      (uint8_t)(value >> 16), (uint8_t)(value >> 24)};
++    return writeBytes(spi, address, data, length);
++}
++
++int apolloTouchLoadFirmware(struct geni_spi *spi, const uint8_t *fw, size_t length)
++{
++    if (!spi || !fw || !spi->se.delay_us)
++        return GENI_ERR_PARAM;
++    if (length != 0x22000 || readLe32(fw) != 0x100 || (fw[0x28] & 0x10) ||
++        memcmp(fw + 0x1fffd, "NVT", 3) || fw[0x1f000] + fw[0x1f001] != 255)
++        return GENI_ERR_PROTO;
++
++    struct Section sections[15];
++    for (unsigned i = 0; i < 15; ++i) {
++        if (i < 2) {
++            const uint8_t *entry = fw + 12 * i;
++            sections[i] = (struct Section){readLe32(entry), readLe32(entry + 4),
++                                           readLe32(entry + 8), readLe32(fw + 0x18 + 4 * i)};
++        } else {
++            const uint8_t *entry = fw + 0x30 + 16 * (i - 2);
++            sections[i] = (struct Section){readLe32(entry + 8), readLe32(entry),
++                                           readLe32(entry + 4), readLe32(entry + 12)};
++        }
++        const struct Section *section = &sections[i];
++        if (i < 2 && (!section->size || section->size > 0x1ffff))
++            return GENI_ERR_PROTO;
++        if (section->size &&
++            (section->offset >= length || section->size >= length - section->offset ||
++             section->address >= 0x40000 || section->size >= 0x40000 - section->address))
++            return GENI_ERR_PROTO;
++    }
++
++    int result = writeRegister(spi, 0x3f0fe, 0x69, 1);
++    if (result)
++        return result;
++    spi->se.delay_us(spi->se.ctx, 5000);
++    result = writeRegister(spi, 0x3f310, 0, 1);
++    for (unsigned i = 0; !result && i < 15; ++i) {
++        const struct Section *section = &sections[i];
++        if (section->size)
++            result = writeBytes(spi, section->address, fw + section->offset, section->size + 1);
++    }
++
++    const uint32_t lengthReg[] = {0x3f118, 0x3f130};
++    for (unsigned i = 0; !result && i < 2; ++i) {
++        result = writeRegister(spi, 0x3f128 + 4 * i, sections[i].address, 3);
++        if (!result)
++            result = writeRegister(spi, lengthReg[i], sections[i].size, 3);
++        if (!result)
++            result = writeRegister(spi, 0x3f100 + 4 * i, sections[i].crc, 4);
++    }
++
++    uint8_t flag;
++    if (!result)
++        result = readEvent(spi, 0x3f30e, &flag, 1);
++    if (!result)
++        result = writeRegister(spi, 0x3f30e, flag | 0x80, 1);
++    if (!result)
++        result = writeRegister(spi, EventPage | 0x60, 0, 1);
++    if (!result)
++        result = writeRegister(spi, EventPage | 0x50, 0xae, 1);
++    if (!result)
++        result = writeRegister(spi, 0x3f10d, 1, 1);
++    if (result)
++        return result;
++
++    spi->se.delay_us(spi->se.ctx, 5000);
++    for (unsigned attempt = 0; attempt < 50; ++attempt) {
++        uint8_t state;
++        result = readEvent(spi, EventPage | 0x60, &state, 1);
++        if (result)
++            return result;
++        if (state >= 0xa1 && state <= 0xaf)
++            return 0;
++        spi->se.delay_us(spi->se.ctx, 10000);
++    }
++    return GENI_ERR_TIMEOUT;
++}
+diff --git a/package/touch/ApolloTouchWire.h b/package/touch/ApolloTouchWire.h
+new file mode 100644
+index 0000000..55243ac
+--- /dev/null
++++ b/package/touch/ApolloTouchWire.h
+@@ -0,0 +1,27 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#pragma once
++
++#include "ApolloTouchReport.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++struct geni_spi;
++struct ApolloTouchGeometry {
++    uint16_t maxX;
++    uint16_t maxY;
++};
++
++// The caller owns SE4 exclusively and has configured the pins, clocks and
++// the SPI engine. Each read selects its own page with a separate SPI
++// transaction. Geometry or frame state changes only after a valid response.
++// Load the locally verified Apollo j3s image into the touchscreen SRAM.
++int apolloTouchLoadFirmware(struct geni_spi *spi, const uint8_t *fw, size_t length);
++int apolloTouchReadGeometry(struct geni_spi *spi, struct ApolloTouchGeometry *geometry);
++int apolloTouchReadFrame(struct geni_spi *spi, const struct ApolloTouchGeometry *geometry,
++                         struct ApolloTouchFrame *frame, enum ApolloTouchReportStatus *status);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/package/touch/test-wire.c b/package/touch/test-wire.c
+new file mode 100644
+index 0000000..1fa3e18
+--- /dev/null
++++ b/package/touch/test-wire.c
+@@ -0,0 +1,137 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++#include "ApolloTouchWire.h"
++#include "ApolloTouchHidReport.h"
++#include "GeniSpi.h"
++
++#include <assert.h>
++#include <string.h>
++#include <stdio.h>
++
++static uint8_t reply[ApolloTouchReportBytes];
++static unsigned calls, failCall;
++static uint8_t offset;
++static size_t readBytes;
++static int uploading;
++static uint32_t pageAddress;
++static uint8_t controller[0x40000];
++
++static void delay(void *cookie, unsigned us)
++{
++    (void)cookie;
++    assert(us == 5000 || us == 10000);
++}
++
++int geni_spi_transfer(struct geni_spi *spi, const uint8_t *tx, uint8_t *rx,
++                      size_t bytes, int keep_cs)
++{
++    assert(spi && tx && !keep_cs);
++    ++calls;
++    if (calls == failCall)
++        return GENI_ERR_TIMEOUT;
++    if (uploading) {
++        if (bytes == 3 && tx[0] == 0xff && rx) {
++            pageAddress = ((uint32_t)tx[1] << 15) | ((uint32_t)tx[2] << 7);
++        } else {
++            uint32_t address = pageAddress | (tx[0] & 0x7f);
++            assert(address + bytes <= sizeof(controller));
++            if (tx[0] & 128) {
++                assert(!rx);
++                memcpy(controller + address, tx + 1, bytes - 1);
++                if (address == 0x3f10d)
++                    controller[0x22d60] = 0xa1;
++            } else {
++                assert(rx && bytes >= 3);
++                memcpy(rx + 2, controller + address, bytes - 2);
++            }
++        }
++        return 0;
++    }
++    assert(rx);
++    if (calls & 1) {
++        assert(bytes == 3 && tx[0] == 0xff && tx[1] == 4 && tx[2] == 0x5a);
++    } else {
++        assert(bytes == readBytes + 2 && tx[0] == offset);
++        for (size_t i = 1; i < bytes; ++i)
++            assert(!tx[i]);
++        rx[0] = rx[1] = 0xff;
++        memcpy(rx + 2, reply, readBytes);
++    }
++    return 0;
++}
++
++int main(int argc, char **argv)
++{
++    struct geni_spi spi = {0};
++    struct ApolloTouchGeometry geometry = {0};
++    offset = 0x78;
++    readBytes = 17;
++    reply[0] = 0x10;
++    reply[1] = 0xef;
++    reply[4] = 4;
++    reply[5] = 56;
++    reply[6] = 9;
++    reply[7] = 96;
++    assert(!apolloTouchReadGeometry(&spi, &geometry));
++    assert(geometry.maxX == 1080 && geometry.maxY == 2400);
++
++    offset = 0;
++    readBytes = sizeof(reply);
++    memset(reply, 0, sizeof(reply));
++    reply[0] = (3 << 3) | 1;
++    reply[1] = 67;
++    reply[2] = 150;
++    reply[3] = 0x80;
++    reply[6] = (1 << 3) | 2;
++    struct ApolloTouchFrame frame = {0};
++    enum ApolloTouchReportStatus status;
++    assert(!apolloTouchReadFrame(&spi, &geometry, &frame, &status));
++    assert(status == ApolloTouchValid && frame.active == 5);
++    assert(frame.contacts[2].x == UINT16_MAX && frame.contacts[2].y == UINT16_MAX);
++
++    struct ApolloTouchFrame previous = frame;
++    memset(reply, 0, 6);
++    assert(!apolloTouchReadFrame(&spi, &geometry, &frame, &status));
++    assert(status == ApolloTouchValid && frame.active == 1);
++    uint8_t hid[ApolloTouchHidReportBytes];
++    assert(apolloTouchEncodeHid(&previous, &frame, hid) == 2);
++    assert(hid[0] == 3 && hid[1] == 3 && hid[2] == 1);
++    assert(hid[7] == 2 && hid[8] == 3 && hid[9] == 0xff && hid[10] == 0x7f);
++    assert(hid[11] == 0xff && hid[12] == 0x7f && hid[sizeof(hid) - 1] == 2);
++
++    frame = previous;
++    memset(reply, 0xfd, 6);
++    assert(!apolloTouchReadFrame(&spi, &geometry, &frame, &status));
++    assert(status == ApolloTouchWatchdog && frame.active == 5);
++    memset(reply, 0x77, 6);
++    assert(!apolloTouchReadFrame(&spi, &geometry, &frame, &status));
++    assert(status == ApolloTouchEsd && frame.active == 5);
++
++    memset(reply, 0, sizeof(reply));
++    failCall = calls + 2;
++    assert(apolloTouchReadFrame(&spi, &geometry, &frame, &status) == GENI_ERR_TIMEOUT);
++    assert(status == ApolloTouchEsd && frame.active == 5);
++    assert(!apolloTouchReadFrame(&spi, &geometry, &frame, &status));
++    assert(status == ApolloTouchValid && !frame.active);
++
++    assert(argc == 2);
++    static uint8_t firmware[0x22000];
++    FILE *file = fopen(argv[1], "rb");
++    assert(file && fread(firmware, 1, sizeof(firmware), file) == sizeof(firmware));
++    assert(fgetc(file) == EOF);
++    fclose(file);
++    uploading = 1;
++    spi.se.delay_us = delay;
++    unsigned before = calls;
++    assert(apolloTouchLoadFirmware(&spi, firmware, 8) == GENI_ERR_PROTO);
++    assert(calls == before);
++    failCall = calls + 2;
++    assert(apolloTouchLoadFirmware(&spi, firmware, sizeof(firmware)) == GENI_ERR_TIMEOUT);
++    assert(calls == failCall && !controller[0x3f10d]);
++
++    assert(!apolloTouchLoadFirmware(&spi, firmware, sizeof(firmware)));
++    assert(!memcmp(controller, firmware + 0x100, 80960));
++    assert(!memcmp(controller + 160064, firmware + 98560, 17272));
++    assert(controller[0x3f30e] & 0x80);
++    assert(controller[0x22d50] == 0xae && controller[0x22d60] == 0xa1);
++    assert(controller[0x3f10d] == 1);
++}

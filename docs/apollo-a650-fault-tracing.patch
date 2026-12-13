@@ -1,0 +1,475 @@
+diff --git a/NativeAdrenoRing.cpp b/NativeAdrenoRing.cpp
+index 19d6f8c..7b7e4cb 100644
+--- a/NativeAdrenoRing.cpp
++++ b/NativeAdrenoRing.cpp
+@@ -102,8 +102,20 @@ extern "C" {volatile uint32_t native_adreno_ring_log[4][4+112];volatile uint32_t
+ /* GPU page table switches: [0] by the CP (CP_SMMU_TABLE_UPDATE in a framed prologue), [1] by the CPU while the GPU was idle, [2] process
+  * tables made, [3] process tables freed, [4] live process tables, [5] their peak, [6] the last failure (IOReturn), [7] its step. */
+ extern "C" {volatile uint32_t native_adreno_table_switches[8];}
+-IOReturn NativeAdrenoRing::poison()
+-{
++extern "C" {volatile uint64_t native_adreno_ring_first_poison[8];}
++__attribute__((noinline)) IOReturn NativeAdrenoRing::poison()
++{
++    uint64_t empty=0;
++    if(__atomic_compare_exchange_n(&native_adreno_ring_first_poison[0],&empty,1,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
++        native_adreno_ring_first_poison[1]=(uint64_t)__builtin_return_address(0);
++        native_adreno_ring_first_poison[2]=seqno_;
++        native_adreno_ring_first_poison[3]=completed_;
++        native_adreno_ring_first_poison[4]=next_;
++        native_adreno_ring_first_poison[5]=rptr_shadow_;
++        native_adreno_ring_first_poison[6]=fence_?fence_[0]:0;
++        native_adreno_ring_first_poison[7]=fence_?fence_[1]:0;
++        __atomic_store_n(&native_adreno_ring_first_poison[0],2,__ATOMIC_RELEASE);
++    }
+     poisoned_=true;return kIOReturnIOError;
+ }
+ IOReturn NativeAdrenoRing::a650Health()
+diff --git a/NativeAdrenoSubmit.cpp b/NativeAdrenoSubmit.cpp
+index f58f7f2..8e78a16 100644
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -2,6 +2,7 @@
+ #include "NativeGpuTrace.h"
+ /* SPDX-License-Identifier: MIT */
+ #include "NativeAdrenoSubmit.h"
++#include "NativeAdrenoFaultMap.h"
+ #include "AdrenoPM4.h"
+ #include <IOKit/IOLib.h>
+ 
+@@ -239,8 +240,55 @@ void NativeAdrenoSubmit::noteJobTime(const Job &job,uint32_t stamped,uint64_t st
+         native_adreno_job_time[7]=m+1;
+     }
+ }
+-IOReturn NativeAdrenoSubmit::poison()
++extern "C" {volatile uint64_t native_adreno_submit_first_poison[8];}
++/* First poisoned submission's outstanding jobs, at most eight. Captured under
++ * the caller's submit lock, before retaining the poisoned state. Reads only:
++ * fence,pid,context,FAR,FSR,FSYNR0,TTBR0,BO count,exact handle,low32 candidate
++ * mapping count,first candidate handle/address/base/bytes,submission map epoch.
++ * Then eight fields from all live VM mappings: candidate count, live count, first
++ * handle/address/base/bytes/permissions/kind. Candidates are not proof of
++ * truncation, and do not alter fault handling. Finally: actual TTBR read status,
++ * TTBR0/1 and ten fields describing matches in the last 256 successful unmaps. */
++extern "C" {volatile uint64_t native_adreno_submit_fault_jobs[8][36];volatile uint32_t native_adreno_submit_fault_jobs_count;}
++__attribute__((noinline)) IOReturn NativeAdrenoSubmit::poison()
+ {
++    uint64_t empty=0;
++    if(__atomic_compare_exchange_n(&native_adreno_submit_first_poison[0],&empty,1,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE)) {
++        native_adreno_submit_first_poison[1]=(uint64_t)__builtin_return_address(0);
++        native_adreno_submit_first_poison[2]=attached_;
++        native_adreno_submit_first_poison[3]=poisoned_;
++        native_adreno_submit_first_poison[4]=0;
++        native_adreno_submit_first_poison[5]=0;
++        native_adreno_submit_first_poison[6]=0;
++        native_adreno_submit_first_poison[7]=0;
++        uint32_t fault[4]={};
++        // Same SMMUv2 fault mask used by the board lease and stream monitor.
++        if(vm_ && !vm_->faultState(fault) && (fault[0]&0xc00001feu)) {
++            const uint64_t address=(uint64_t(fault[2])<<32)|fault[1];
++            uint64_t tables[2]={};const IOReturn tableStatus=vm_->faultTables(tables);
++            unsigned n=0;
++            for(const auto &job:jobs_)if(job.active && n<8) {
++                const NativeAdrenoVm *space=job.vm?job.vm:vm_;
++                uint64_t row[36]={job.fence,uint32_t(job.owner),job.context,address,fault[0],fault[3],
++                    space->ttbr0(),job.count,space->handleAt(address),0,0,0,0,0,job.vm_next};
++                for(size_t i=0;i<job.count;++i) {
++                    uint64_t base=0,candidate=0;size_t bytes=0;unsigned permissions=0;
++                    if(!space->describe(job.handles[i],&base,&bytes,&permissions) &&
++                       NativeAdrenoFaultLowWordAlias(address,base,bytes,&candidate)) {
++                        if(!row[9]) {row[10]=job.handles[i];row[11]=candidate;row[12]=base;row[13]=bytes;}
++                        ++row[9];
++                    }
++                }
++                space->faultAliases(address,row+15);
++                row[23]=uint32_t(tableStatus);row[24]=tables[0];row[25]=tables[1];
++                space->faultUnmapped(address,row+26);
++                for(unsigned i=0;i<36;++i)native_adreno_submit_fault_jobs[n][i]=row[i];
++                ++n;
++            }
++            __atomic_store_n(&native_adreno_submit_fault_jobs_count,n,__ATOMIC_RELEASE);
++        }
++        __atomic_store_n(&native_adreno_submit_first_poison[0],2,__ATOMIC_RELEASE);
++    }
+     poisoned_=true;return kIOReturnIOError;
+ }
+ NativeAdrenoSubmit::Job *NativeAdrenoSubmit::find(uint32_t fence)
+diff --git a/NativeAdrenoVm.cpp b/NativeAdrenoVm.cpp
+index e67fb99..afad941 100644
+--- a/NativeAdrenoVm.cpp
++++ b/NativeAdrenoVm.cpp
+@@ -1,6 +1,7 @@
+ /* SPDX-License-Identifier: MIT */
+ #include "NativeAdrenoVm.h"
+ #include "NativeAdrenoVmAlias.h"
++#include "NativeAdrenoFaultMap.h"
+ extern "C" volatile uint32_t native_adreno_trace_stage;
+ extern "C" {int (*native_adreno_dram_read32)(uint64_t,uint32_t *);int (*native_adreno_cached_read32)(uint64_t,uint32_t *);
+     int (*native_adreno_line_audit)(uint64_t,size_t,uint32_t *,uint32_t *);}
+@@ -159,6 +160,7 @@ IOReturn NativeAdrenoVm::attach(const ArmSmmu4KIo *io,ArmSmmu4KContextConfig *co
+     if(!changes_ || !alias_scratch_ || !mappings_ || !order_ || !care_ || !index_.allocate()) {freeTables();return kIOReturnNoMemory;}
+     for(size_t i=0;i<64;++i)mappings_[i]=Mapping{};
+     free_hint_=0;high_=0;memset(class_spans_,0,sizeof(class_spans_));order_count_[0]=order_count_[1]=0;
++    unmaps_=0;memset(unmapped_,0,sizeof(unmapped_));
+     care_count_=0;memset(kind_count_,0,sizeof(kind_count_));memset(kind_work_,0,sizeof(kind_work_));
+     submit_skips_=complete_skips_=0;mode_=mode();
+     io_=*io;context_=context;streams_=streams;budget_=budget;
+@@ -489,6 +491,8 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
+         native_adreno_vm_kind_us[kind][2]=native_adreno_vm_kind_us[kind][2]+spans;
+     }
+     index_.erase(record->handle);
++    const uint64_t sequence=++unmaps_;
++    unmapped_[(sequence-1)%256]={sequence,record->handle,record->iova,record->memory->bytes(),record->permissions,record->kind};
+     const size_t slot=(size_t)(record-mappings_);if(slot<free_hint_)free_hint_=slot;
+     *record={};--objects_;
+     while(high_ && !mappings_[high_-1].memory)--high_;result_.complete=true;return kIOReturnSuccess;
+@@ -831,6 +835,51 @@ uint64_t NativeAdrenoVm::handleAt(uint64_t iova) const
+     }
+     return 0;
+ }
++void NativeAdrenoVm::faultAliases(uint64_t address,uint64_t out[8]) const
++{
++    if(!out)return;
++    for(unsigned i=0;i<8;++i)out[i]=0;
++    if(!attached_ || !mappings_)return;
++    for(size_t i=0;i<high_;++i) {
++        const Mapping &m=mappings_[i];
++        if(!m.memory)continue;
++        ++out[1];uint64_t candidate=0;
++        if(!NativeAdrenoFaultLowWordAlias(address,m.iova,m.memory->bytes(),&candidate))continue;
++        if(!out[0]) {
++            out[2]=m.handle;out[3]=candidate;out[4]=m.iova;out[5]=m.memory->bytes();
++            out[6]=m.permissions;out[7]=m.kind;
++        }
++        ++out[0];
++    }
++}
++void NativeAdrenoVm::faultUnmapped(uint64_t address,uint64_t out[10]) const
++{
++    if(!out)return;
++    for(unsigned i=0;i<10;++i)out[i]=0;
++    out[2]=unmaps_;
++    for(const auto &m:unmapped_)if(m.sequence) {
++        uint64_t candidate=address;
++        const bool exact=address>=m.base && address-m.base<m.bytes;
++        const bool alias=!exact && NativeAdrenoFaultLowWordAlias(address,m.base,m.bytes,&candidate);
++        if(!exact && !alias)continue;
++        ++out[exact?0:1];
++        if(!out[3] || m.sequence>out[3]) {
++            out[3]=m.sequence;out[4]=m.handle;out[5]=m.base;out[6]=m.bytes;
++            out[7]=candidate;out[8]=m.permissions;out[9]=m.kind;
++        }
++    }
++}
++IOReturn NativeAdrenoVm::faultTables(uint64_t out[2]) const
++{
++    if(!out || !attached_ || poisoned_ || !io_.read64)return kIOReturnBadArgument;
++    uint64_t offset=0;
++    for(const auto &region:regions_)if(region.state && region.state->context_offset)offset=region.state->context_offset;
++    if(!offset)return kIOReturnNotReady;
++    uint64_t lo=0,hi=0;
++    if(io_.read64(io_.cookie,(size_t)offset+0x20,&lo) ||
++       io_.read64(io_.cookie,(size_t)offset+0x28,&hi))return kIOReturnIOError;
++    out[0]=lo;out[1]=hi;return kIOReturnSuccess;
++}
+ IOReturn NativeAdrenoVm::faultState(uint32_t out[4]) const
+ {
+     if(!out || !attached_ || poisoned_)return kIOReturnBadArgument;
+diff --git a/NativeAdrenoVm.h b/NativeAdrenoVm.h
+index 085fbfc..01fb2e8 100644
+--- a/NativeAdrenoVm.h
++++ b/NativeAdrenoVm.h
+@@ -93,6 +93,11 @@ class NativeAdrenoVm final {
+     NativeAdrenoHandleIndex index_;   /* live handle -> its mappings_ slot */
+     size_t free_hint_=0;   /* no free mappings_ slot below it */
+     size_t high_=0;   /* no live mappings_ slot at or above it: the walks over every mapping stop there */
++    /* Successful unmaps only, metadata without references or executable aliases.
++     * Bounded first-fault history; existing VM serialization protects it. */
++    struct Unmapped {uint64_t sequence,handle,base,bytes,permissions,kind;};
++    Unmapped unmapped_[256]{};
++    uint64_t unmaps_=0;
+     size_t class_spans_[16]{};   /* mapped spans per alias class, so a map counts the other classes without a walk */
+     size_t import_spans_[16]{};   /* the imported mappings' ranges per alias class */
+     NativeAdrenoVmRegion regions_[2]{};
+@@ -212,6 +217,15 @@ public:
+     /* Map handles count up and are never reused, so they order mappings in time: the next one, and the one over a GPU address (0: none). */
+     uint64_t nextHandle() const {return next_handle_;}
+     uint64_t handleAt(uint64_t iova) const;
++    /* Caller holds the VM's existing serialization. Read-only first-fault diagnostic:
++     * low32 candidates, live maps visited, first handle/address/base/bytes/permissions/kind.
++     * Searches every live mapping, not just the submission's retained IB handles. */
++    void faultAliases(uint64_t address,uint64_t out[8]) const;
++    /* exact count, low32 count, total unmaps, newest matching sequence/handle/base/bytes/
++     * candidate/permissions/kind among the last 256 successful unmaps. */
++    void faultUnmapped(uint64_t address,uint64_t out[10]) const;
++    /* Actual context-bank TTBR0/1, read only. Output committed only on success. */
++    IOReturn faultTables(uint64_t out[2]) const;
+     /* Only a scheduler's actual successful GPU completion may call this.
+      * A timeout, interrupt bit alone or CPU-written timestamp is insufficient. */
+     IOReturn retireJobAfterCompletion(uint64_t handle);
+diff --git a/NativeGpuTrace.inc b/NativeGpuTrace.inc
+index bd8bb75..b7cf197 100644
+--- a/NativeGpuTrace.inc
++++ b/NativeGpuTrace.inc
+@@ -6,6 +6,13 @@ extern "C" uint64_t native_gpu_role_thread(uint32_t pid,uint32_t role) {return g
+ /* SPDX-License-Identifier: MIT */
+ /* Included by the IOKit publisher; no allocation or GPU lock in a trace write. */
+ #include "NativeGpuTraceStore.h"
++#if defined(__APPLE__)
++#define NATIVE_GPU_PROBLEM_OPTIONAL __attribute__((weak_import))
++#else
++#define NATIVE_GPU_PROBLEM_OPTIONAL __attribute__((weak))
++#endif
++extern "C" void native_gpu_trace_problem_observed(uint32_t,uint32_t,const uint64_t *,uint32_t) NATIVE_GPU_PROBLEM_OPTIONAL;
++#undef NATIVE_GPU_PROBLEM_OPTIONAL
+ static NativeGpuTraceStore gpuTrace;
+ static uint32_t gpuTraceOn;
+ static NativeGpuTraceRecord *gpuMetadata;
+@@ -25,6 +32,9 @@ extern "C" int native_gpu_trace_enabled(void) {return __atomic_load_n(&gpuTraceO
+ extern "C" void native_gpu_trace_record(uint32_t event,uint32_t pid,const uint64_t *values,uint32_t count)
+ {
+     if(!native_gpu_trace_enabled() || count>12 || (count && !values) || !native_gpu_latency_event(event,values,count))return;
++    // Optional platform observation, after trace admission; existing ring/metadata semantics stay unchanged.
++    if(event==GpuTraceProblem && &native_gpu_trace_problem_observed)
++        native_gpu_trace_problem_observed(event,pid,values,count);
+     NativeGpuTraceRecord record{};uint64_t ns=0;
+     absolutetime_to_nanoseconds(mach_absolute_time(),&ns);
+     record.us=ns/1000;record.event=event;record.pid=pid;
+diff --git a/NativeGpuTraceTest.cpp b/NativeGpuTraceTest.cpp
+index 60b8b61..b6e1ceb 100644
+--- a/NativeGpuTraceTest.cpp
++++ b/NativeGpuTraceTest.cpp
+@@ -12,11 +12,28 @@ static void *IOMallocZero(size_t n){return calloc(1,n);}
+ static uint64_t mach_absolute_time(){return std::chrono::steady_clock::now().time_since_epoch().count();}
+ static void absolutetime_to_nanoseconds(uint64_t t,uint64_t *out){*out=t;}
+ #include "NativeGpuTrace.inc"
++#ifndef NATIVE_GPU_TRACE_NO_OBSERVER
++static unsigned observedProblems;
++extern "C" void native_gpu_trace_problem_observed(uint32_t event,uint32_t pid,const uint64_t *values,uint32_t count) {
++ assert(event==GpuTraceProblem && pid==61 && values && count==2);++observedProblems;
++}
++#endif
+ int main() {
+     NativeGpuThreadTargets targets;assert(targets.find(61,1)==0);targets.record(61,1,100);
+     targets.record(61,1,200);targets.record(61,2,250);targets.record(0,1,300);
+     assert(targets.find(61,1)==200);assert(targets.find(61,2)==250);assert(targets.find(0,1)==0);
+     gpuTraceInit();
++    uint64_t problem[2]={0,0x70617773}; // bounded text "swap"
++    native_gpu_trace_record(GpuTraceProblem,61,problem,2);
++#ifndef NATIVE_GPU_TRACE_NO_OBSERVER
++    assert(observedProblems==1);
++#endif
++    __atomic_store_n(&gpuTraceOn,0u,__ATOMIC_RELEASE);
++    native_gpu_trace_record(GpuTraceProblem,61,problem,2);
++#ifndef NATIVE_GPU_TRACE_NO_OBSERVER
++    assert(observedProblems==1);
++#endif
++    __atomic_store_n(&gpuTraceOn,1u,__ATOMIC_RELEASE);
+     uint64_t thread[6]={3456,1,0,0,0,0};native_gpu_trace_record(63,61,thread,6);
+     uint64_t encode[6]={3457,2,0,0,0,0};native_gpu_trace_record(63,61,encode,6);
+     assert(native_gpu_role_thread(61,1)==3456 && native_gpu_role_thread(61,2)==3457);
+diff --git a/README.md b/README.md
+index be048dc..ed5fc63 100644
+--- a/README.md
++++ b/README.md
+@@ -82,3 +82,22 @@ Counters: `native_adreno_pool_state` (ranges, KiB total, free and lowest free, g
+ The hang check takes a CP snapshot before recovery and retains it until the next hang. `native_adreno_stall_hang` identifies that hang. For a fault with a zero upper address word, `native_adreno_stall_fault` searches the job's IB1s and up to 512 referenced IB2s for the low word and a nearby base followed by zero. Matches are diagnostic candidates, not decoded address operands. Each new snapshot clears the previous search.
+ 
+ `NativeGpuPerfCounters.h` defines the opt-in 19-counter A7XX BR plan used by sheng diagnostics. Capture records selector readback, unstable 64-bit reads, reset masks and preemption epochs. The host check verifies the register plan against pinned Mesa XML.
++
++## First poison diagnostics
++
++`native_adreno_ring_first_poison` and `native_adreno_submit_first_poison` release-publish the first failing caller PC once (word0=2 ready, word1=return PC). Ring words2..7 capture issued/completed fence, WPTR, RPTR shadow and the two fence-page words. They add no MMIO and do not change error handling. Resolve PCs against the exact prelinked image; they do not prove hardware recovery. Apollo integration targets XNU12377.121.6.
++
++## Optional problem-trace observer
++
++The admitted event65 trace path calls the weak optional platform hook
++`native_gpu_trace_problem_observed` before storing the existing record. With no
++hook the original ring/metadata behavior is unchanged. Apollo uses a bounded
++printable console observer to retain diagnostic messages through timed RAM boots.
++The host trace-store test checks admitted delivery and disabled-trace suppression;
++this callback is not GPU completion or recovery.
++
++## First-poison fault ownership
++
++The first poisoned submit records up to eight outstanding jobs when SMMU fault state is present: fence, owner, context, TTBR, exact mapping and retained mappings with matching low32-bit address spans. A low-word match is a diagnostic candidate, not proof of truncation. The snapshot reads existing fault registers and retained metadata; it does not clear faults, map aliases, free jobs or change guard policy. The initial Apollo run captured compositor PID48/context2 with bank0 FAR0xe9c000 and no command-storage alias. The expanded snapshot also searches every live mapping in each captured VM, reporting candidate count, live count, first matching handle/address/base/size/permissions/kind separately from the retained-IB search. ASan/UBSan tests cover non-IB resources above4GiB, ambiguous matches, removal and bounds without MMIO/cache changes; expanded target qualification is pending.
++
++The next first-fault diagnostic reads actual context-bank TTBR0/1 with a separate status (failed reads preserve output), and searches metadata from each captured VM's last 256 successful unmaps. History records no object references and never delays or changes unmaps. It reports exact and low-word candidate counts, total unmaps and the newest matching record; missing matches beyond the retained history are inconclusive. ASan/UBSan covers actual-vs-expected table values, both register-read failures, unmap-history exact/alias matches, 256-entry overwrite, no retained references and unchanged MMIO/cache behaviour. Native and hardware qualification of this extension are pending.
+diff --git a/tests/test_gpuctx.cpp b/tests/test_gpuctx.cpp
+index 43df4ec..8a5e20a 100644
+--- a/tests/test_gpuctx.cpp
++++ b/tests/test_gpuctx.cpp
+@@ -122,6 +122,46 @@ int main()
+     CHECK(first->vm()->ttbr0()!=second->vm()->ttbr0());
+     CHECK(other.retireQuiesced()==kIOReturnBusy && other.ready());
+     CHECK(first->vm()->objectCount()==4 && second->vm()->objectCount()==4);
++    /* A live resource not retained as an execbuf IB is still searched. Two VAs
++     * have the same low word: report ambiguity, never choose a mapping to execute. */
++    NativeAdrenoMemory resource,resource2;
++    CHECK(resource.allocate(8192,40,false,8192)==kIOReturnSuccess);
++    CHECK(resource2.allocate(8192,40,false,8192)==kIOReturnSuccess);
++    uint64_t rh=0,rh2=0,aliases[8];
++    CHECK(first->vm()->map(&resource,0,UINT64_C(0x100e9c000),3,0,2,&rh)==kIOReturnSuccess);
++    CHECK(first->vm()->map(&resource2,0,UINT64_C(0x200e9c000),3,0,2,&rh2)==kIOReturnSuccess);
++    std::vector<uint32_t> unchanged(mmio,mmio+SMMU_BYTES/4);const size_t maintenance=calls.size();
++    first->vm()->faultAliases(0xe9c100,aliases);
++    CHECK(aliases[0]==2 && aliases[1]==6 && aliases[2]==rh && aliases[3]==UINT64_C(0x100e9c100));
++    CHECK(aliases[4]==UINT64_C(0x100e9c000) && aliases[5]==8192 && aliases[6]==3);
++    CHECK(!first->vm()->handleAt(0xe9c100));
++    CHECK(calls.size()==maintenance && !std::memcmp(unchanged.data(),mmio,sizeof(mmio)));
++    CHECK(first->vm()->unmap(rh)==kIOReturnSuccess);
++    first->vm()->faultAliases(0xe9c100,aliases);
++    CHECK(aliases[0]==1 && aliases[1]==5 && aliases[2]==rh2);
++    first->vm()->faultAliases(0xe9e000,aliases);CHECK(!aliases[0] && aliases[1]==5);
++    first->vm()->faultAliases(UINT64_C(0x200e9c100),aliases);CHECK(!aliases[0]);
++    CHECK(first->vm()->unmap(rh2)==kIOReturnSuccess);
++    uint64_t history[10];
++    const size_t historyMaintenance=calls.size();unchanged.assign(mmio,mmio+SMMU_BYTES/4);
++    first->vm()->faultUnmapped(0xe9c100,history);
++    CHECK(history[0]==0 && history[1]==2 && history[2]==2 && history[3]==2 && history[4]==rh2);
++    CHECK(history[5]==UINT64_C(0x200e9c000) && history[7]==UINT64_C(0x200e9c100));
++    first->vm()->faultUnmapped(UINT64_C(0x100e9c100),history);
++    CHECK(history[0]==1 && history[1]==0 && history[4]==rh);
++    first->vm()->faultUnmapped(0xe9e000,history);CHECK(!history[0] && !history[1] && history[2]==2);
++    CHECK(calls.size()==historyMaintenance && !std::memcmp(unchanged.data(),mmio,sizeof(mmio)));
++    /* The history overwrites old metadata, without retaining the resource. */
++    for(unsigned i=0;i<256;++i) {
++        uint64_t h=0;
++        CHECK(first->vm()->map(&resource,0,UINT64_C(0x300000000),3,0,2,&h)==kIOReturnSuccess);
++        CHECK(first->vm()->unmap(h)==kIOReturnSuccess);
++    }
++    first->vm()->faultUnmapped(0xe9c100,history);CHECK(!history[0] && !history[1] && history[2]==258);
++    CHECK(resource.deviceReferences()==0 && resource2.deviceReferences()==0);
++    std::puts("PASS bounded unmap history finds exact/low-word candidates and expires old metadata without retaining resources");
++    first->vm()->faultAliases(0xe9c100,aliases);CHECK(!aliases[0] && aliases[1]==4);
++    std::puts("PASS all-live VM alias search covers non-IB resources, ambiguity, removal and bounds without MMIO/cache changes");
+     CHECK(other.probeBuffer(first,&handle,&iova,&bytes)==kIOReturnSuccess && iova==layout.iovas[4]+0xF00);
+     CHECK(other.destroyVm(first)==kIOReturnSuccess && other.destroyVm(second)==kIOReturnSuccess);
+     CHECK(other.liveVms()==0);
+diff --git a/tests/test_ring.cpp b/tests/test_ring.cpp
+index 795e4af..d4d0110 100644
+--- a/tests/test_ring.cpp
++++ b/tests/test_ring.cpp
+@@ -16,6 +16,7 @@ struct Peer {
+     uint32_t fail_reg=UINT32_MAX;
+     Peer():regs(0x10000,0){}
+ };
++extern "C" {extern volatile uint64_t native_adreno_ring_first_poison[8];}
+ static Peer peer;
+ static uint64_t clock_us=0;
+ static int write32(void *cookie,uint32_t reg,uint32_t value)
+@@ -349,4 +350,6 @@ int main()
+         CHECK(r.wait(end,&clock_,0,&observed)==NativeAdrenoRingFencePoisoned && r.poisoned());
+     }
+     std::puts("PASS A650 framing, required monitor, genuine idle fences, CP-table/preemption refusal and failed-read retention");
++    CHECK(__atomic_load_n(&native_adreno_ring_first_poison[0],__ATOMIC_ACQUIRE)==2);
++    CHECK(native_adreno_ring_first_poison[1]!=0);
+ }
+diff --git a/tests/test_submit.cpp b/tests/test_submit.cpp
+index c80fc8d..e2472d5 100644
+--- a/tests/test_submit.cpp
++++ b/tests/test_submit.cpp
+@@ -12,6 +12,8 @@ extern "C" {
+ extern volatile uint32_t native_adreno_stall_hang;
+ extern volatile uint32_t native_adreno_stall[24];
+ extern volatile uint32_t native_adreno_stall_fault[32];
++extern volatile uint64_t native_adreno_submit_first_poison[8],native_adreno_submit_fault_jobs[8][36];
++extern volatile uint32_t native_adreno_submit_fault_jobs_count;
+ }
+ IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *out)
+ {CHECK(out);*out={};return kIOReturnSuccess;}
+@@ -117,6 +119,23 @@ extern "C" {extern volatile uint32_t native_adreno_submit_ibs[4],native_adreno_d
+     extern volatile uint64_t native_adreno_submit_us[8];}
+ int main()
+ {
++    /* Read the active register image, not the expected VM table; a failed read
++     * leaves caller output intact and never alters the bank. */
++    {
++        Path p;CHECK(exposed(p)==kIOReturnSuccess);
++        const uint64_t actual[2]={UINT64_C(0x10000dead000),UINT64_C(0x10000beef000)};
++        std::memcpy(mmio+(CB+0x20)/4,&actual[0],8);std::memcpy(mmio+(CB+0x28)/4,&actual[1],8);
++        std::vector<uint32_t> before(mmio,mmio+SMMU_BYTES/4);
++        uint64_t tables[2]={};CHECK(!p.vm.faultTables(tables));
++        CHECK(tables[0]==actual[0] && tables[1]==actual[1] && tables[0]!=p.vm.ttbr0());
++        for(unsigned failure=1;failure<=2;++failure) {
++            tables[0]=123;tables[1]=456;mf.fail_call=mf.calls+failure;
++            CHECK(p.vm.faultTables(tables)==kIOReturnIOError && tables[0]==123 && tables[1]==456);
++            mf.fail_call=0;
++        }
++        CHECK(!std::memcmp(before.data(),mmio,sizeof(mmio)));
++        std::puts("PASS actual TTBR snapshot and both read failures preserve MMIO and caller outputs");
++    }
+     /* One validated indirect-buffer submission with exact ring bytes. */
+     {
+         Path p;CHECK(exposed(p)==kIOReturnSuccess);
+@@ -278,6 +297,28 @@ int main()
+         CHECK(p.submit.wait(1,&ringclock,100)==kIOReturnSuccess && p.object.deviceReferences()==1);
+         CHECK(p.submit.detach()==kIOReturnSuccess);
+     }
++    /* A first poison snapshots outstanding fault ownership without clearing MMIO
++     * or releasing mappings; diagnostic candidates are never execution permission. */
++    {
++        Path p;CHECK(exposed(p)==kIOReturnSuccess);
++        NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,4096};uint32_t fence=0;
++        CHECK(p.submit.submit(&buffer,1,0,&fence)==kIOReturnSuccess);
++        native_adreno_submit_first_poison[0]=0;native_adreno_submit_fault_jobs_count=0;
++        mmio[(CB+0x58)/4]=0x80000402;mmio[(CB+0x60)/4]=0x800100;mmio[(CB+0x68)/4]=0x70002;
++        std::vector<uint32_t> before(mmio,mmio+SMMU_BYTES/4);const size_t writes=cp.writes.size();
++        cp.fail_acquire=cp.acquire+1;
++        CHECK(p.submit.wait(fence,&ringclock,0)==kIOReturnIOError);
++        CHECK(native_adreno_submit_fault_jobs_count==1);
++        CHECK(native_adreno_submit_fault_jobs[0][0]==fence && native_adreno_submit_fault_jobs[0][3]==0x800100);
++        CHECK(native_adreno_submit_fault_jobs[0][4]==0x80000402 && native_adreno_submit_fault_jobs[0][8]==p.handle);
++        CHECK(!native_adreno_submit_fault_jobs[0][9]);
++        CHECK(!native_adreno_submit_fault_jobs[0][15] && native_adreno_submit_fault_jobs[0][16]==1);
++        CHECK(!native_adreno_submit_fault_jobs[0][23] && native_adreno_submit_fault_jobs[0][24]==p.vm.ttbr0());
++        CHECK(!native_adreno_submit_fault_jobs[0][28]);
++        CHECK(!std::memcmp(before.data(),mmio,sizeof(mmio)) && writes==cp.writes.size());
++        CHECK(p.object.deviceReferences()==2 && p.submit.outstanding()==1 && p.submit.poisoned());
++        std::puts("PASS first-poison fault ownership snapshot is read-only and retains the outstanding job");
++    }
+     /* A commit that poisons the ring retains every reference and disables execbuf. */
+     {
+         Path p;CHECK(exposed(p)==kIOReturnSuccess);
+diff --git a/NativeAdrenoFaultMap.h b/NativeAdrenoFaultMap.h
+new file mode 100644
+index 0000000..14a77db
+--- /dev/null
++++ b/NativeAdrenoFaultMap.h
+@@ -0,0 +1,13 @@
++/* SPDX-License-Identifier: MIT */
++#pragma once
++#include <stdint.h>
++
++/* Diagnostic candidate only: does a retained mapping contain an address with
++ * the fault's low 32 bits but different upper bits? Never maps or validates it. */
++inline bool NativeAdrenoFaultLowWordAlias(uint64_t fault,uint64_t base,uint64_t bytes,uint64_t *candidate)
++{
++    if(!candidate || fault>UINT32_MAX || !bytes)return false;
++    const uint64_t delta=uint32_t(fault)-uint32_t(base);
++    if(delta>=bytes || base+delta<base || base+delta==fault)return false;
++    *candidate=base+delta;return true;
++}
+diff --git a/tests/test_fault_alias.cpp b/tests/test_fault_alias.cpp
+new file mode 100644
+index 0000000..167a55f
+--- /dev/null
++++ b/tests/test_fault_alias.cpp
+@@ -0,0 +1,17 @@
++/* SPDX-License-Identifier: MIT */
++#include "../NativeAdrenoFaultMap.h"
++#include <assert.h>
++#include <stdio.h>
++int main() {
++ uint64_t out=0;
++ assert(NativeAdrenoFaultLowWordAlias(0x38c48100,0x138c48000,0x1000,&out) && out==0x138c48100);
++ assert(NativeAdrenoFaultLowWordAlias(0x38c48100,0x938c48000,0x1000,&out) && out==0x938c48100);
++ assert(!NativeAdrenoFaultLowWordAlias(0x38c48100,0x38c48000,0x1000,&out));
++ assert(!NativeAdrenoFaultLowWordAlias(0x38c49000,0x138c48000,0x1000,&out));
++ assert(!NativeAdrenoFaultLowWordAlias(0x138c48100,0x238c48000,0x1000,&out));
++ assert(NativeAdrenoFaultLowWordAlias(0x100,0x1fffff000,0x2000,&out) && out==0x200000100);
++ assert(!NativeAdrenoFaultLowWordAlias(0x100,0xfffffffffffff000ull,0x2000,&out));
++ assert(!NativeAdrenoFaultLowWordAlias(0x100,0x100000000,0,&out));
++ assert(!NativeAdrenoFaultLowWordAlias(0x100,0x100000000,4096,nullptr));
++ puts("PASS: retained-map low-word candidate boundaries, high bits, wrap and overflow; diagnostic only");
++}

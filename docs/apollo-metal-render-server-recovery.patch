@@ -1,0 +1,259 @@
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index c955d67..7c545b1 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -12,6 +12,7 @@
+ #import <objc/runtime.h>
+ #import <objc/message.h>
+ #include "NativeRenderServer.h"
++#include "RenderServerRecovery.h"
+ #include <os/log.h>
+ #include <algorithm>
+ #include <array>
+@@ -577,11 +578,20 @@ static bool logGpuOn() {static const bool on=getenv("SHENG_LOG_GPU")!=nullptr;re
+ // and the context's loss mask, not here). End it once its completed handlers have seen the error; launchd starts it
+ // again, SpringBoard with it, and the screen comes back at the lock screen. Other clients get AccessRevoked and decide.
+ static bool isRenderServer() {return nativeIsRenderServer();}
+-static void endRenderServerAfterGpuLoss() {
+- static std::atomic<bool> ending{false};
+- if(!isRenderServer() || ending.exchange(true))return;
+- NBLOG(@"native-metal: the render server's GPU context is lost; ending backboardd so launchd starts it again");
++static void endRenderServerAfterGpuLoss(bool lostContext,uint64_t recoveries) {
++ static NativeRenderServerRecovery restart;
++ if(!restart.claim(isRenderServer(),lostContext,recoveries))return;
++ NBLOG(@"native-metal: GPU recovery count=%llu context-lost=%u; restarting render server %@",
++       (unsigned long long)recoveries,(unsigned)lostContext,@NATIVE_RENDER_SERVER);
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(500*NSEC_PER_MSEC)),dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE,0),^{
++  @autoreleasepool {
++   // The runtime publishes its recovery counter before announcing the detail.
++   // Read at the existing delayed exit, without current(), lowering or polling.
++   char notice[1025]={};const size_t needed=nmb_first_recovery_notice(notice,sizeof notice);
++   NBLOG(@"native-metal: GPU recovery notice bytes=%zu captured=%zu",needed,strlen(notice));
++   nativeRenderRecoveryNoticeLines(notice,[](const char *line){NBLOG(@"%s",line);});
++   if(!notice[0])NBLOG(@"native-metal: GPU recovery notice unavailable at delayed exit");
++  }
+   kill(getpid(),SIGTERM);
+  });
+ }
+@@ -3451,7 +3461,13 @@ static char kUserDictionaryKey;
+   for(MTLCommandBufferHandler block in completedHandlers){DetailSpan timing(3,(uintptr_t)(__bridge void *)block,blockInvoke(block),true);block((id<MTLCommandBuffer>)self);}
+   frontStage(self->traceNumber,self.commitIndex,13);
+   dispatch_group_leave(self->_handlers);
+-  if(lost)endRenderServerAfterGpuLoss();
++  uint64_t recoveries=0;
++#if TARGET_OS_IPHONE
++  // Read after handlers: a recovered Vulkan device cannot reuse the compositor's
++  // old pipelines/imports. This atomic snapshot never starts or waits for recovery.
++  if(isRenderServer() && gDevice)recoveries=nmb_device_recovery_count(gDevice);
++#endif
++  if(lost || recoveries)endRenderServerAfterGpuLoss(lost,recoveries);
+  };
+  dispatch_queue_t queue=_queue.completionQueue;
+  if(queue)dispatch_async(queue,run);else run();
+diff --git a/README.md b/README.md
+index ffd2bca..32250c7 100644
+--- a/README.md
++++ b/README.md
+@@ -70,3 +70,15 @@ With `diag=1`, encoding batch end records (type 14, phase 3) store encoding-thre
+ `python3 scripts/check-wallpaper-freeze-host.py` in the resolved tree checks real pixels, callbacks, concurrent parked submissions and process selection.
+ 
+ The macOS plugin entry (the IOGPUMetalDevice subclass), the layout of block-compressed textures and WindowServer's frame pacing options follow [macOS-DroidVM](https://github.com/Droid-VM/macOS-DroidVM), the DroidVM port booted with UniXNU.
++
++## Render-server recovery
++
++The iOS render server requests one delayed process restart after completion handlers return when its runtime has completed a Vulkan device replacement. The runtime's GpuHang/GpuRecoveryVictim errors need not use the legacy DeviceLost Metal code11. Cached pipelines and imported attachments remain refused across generations; ordinary clients and refusals without a recovered device do not request a restart. The existing legacy context-loss path remains.
++
++The counter uses Device::completed_recoveries() from recorded runtime patch0042: an atomic snapshot, with no current-generation lookup, deferred lowering or recovery wait. The first process-wide recovery notice is kept separately for diagnostics. This does not prevent the original device loss or promise that restarted UI will remain healthy.
++
++`python3 scripts/check-render-server-recovery-host.py` exercises the actual request gate with ASan/UBSan, including64concurrent callers. Host results do not qualify the signed target bundle or hardware; the Apollo build and RAM test remain pending.
++
++Recovery diagnostics read the first runtime notice again at the existing delayed exit because the completed-recovery counter is published before notice emission. Every detail chunk fits one 88-byte trace record and carries its own critical prefix; absent or truncated notices are explicit. Notice payload bytes outside printable ASCII are replaced with question marks. Restart delay, process scope, once-only gate and handler ordering are unchanged. Host ASan/UBSan checks cover chunk boundaries through1024bytes, truncation, controls and gate concurrency. Target compilation and diagnostic capture remain pending. Apollo has exercised the previous restart mechanism with continued GPU completions; stable interactive UI and the original loss remain unresolved.
++
++Recovery notice capture matches `Degradation::DeviceRecovered.code()` from the pinned runtime. The short declaration suffix `device-recovered` is not its message ID: the runtime adds `metal2vulkan-degrade-`. Earlier capture compared the short suffix and therefore never retained the notice; delayed logging alone could not fix this. The corrected Rust call needs target compilation and phone verification.
+diff --git a/bridge/NativeMetalObjects.h b/bridge/NativeMetalObjects.h
+index cf08925..967cc18 100644
+--- a/bridge/NativeMetalObjects.h
++++ b/bridge/NativeMetalObjects.h
+@@ -36,6 +36,10 @@ const void *nmb_function_constant_air(size_t *length);
+ 
+ /* loader: a library exporting vkGetInstanceProcAddr (Turnip on the tablet). cache: a writable directory for translated shaders. */
+ NmbDevice *nmb_device_open(const char *loader, const char *cache);
++// Actual completed Vulkan device replacements, not ordinary command errors.
++uint64_t nmb_device_recovery_count(const NmbDevice *);
++// Process-wide first recovery message, retained separately from later warnings.
++size_t nmb_first_recovery_notice(char *out, size_t size);
+ void nmb_device_release(NmbDevice *);
+ size_t nmb_device_name(const NmbDevice *, char *out, size_t size);
+ uint64_t nmb_device_max_buffer_length(const NmbDevice *);
+diff --git a/bridge/NativeMetalObjects.rs b/bridge/NativeMetalObjects.rs
+index ef86e60..a55b0ab 100644
+--- a/bridge/NativeMetalObjects.rs
++++ b/bridge/NativeMetalObjects.rs
+@@ -304,6 +304,8 @@ pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_
+ static PIPELINE_MAKINGS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5]; // n, us, max us, waited us, failed
+ static OTHER_MESSAGES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];      // info, warning or worse
+ static LAST_WARNING: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
++// Keep the first recovery notice apart from warnings that repeated refusals overwrite.
++static FIRST_RECOVERY_NOTICE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+ 
+ fn millis_after(text: &str, marker: &str) -> Option<f64> {
+     let at = text.find(marker)? + marker.len();
+@@ -353,6 +355,13 @@ fn log_message(message: &DebugMessage) {
+ 
+ fn observe_message(message: &DebugMessage) {
+     use std::sync::atomic::Ordering::Relaxed;
++    // Degradation::code includes the runtime's metal2vulkan-degrade- prefix.
++    // Use its public contract rather than the enum declaration's short suffix.
++    if message.id_name == metal2vulkan_runtime::Degradation::DeviceRecovered.code() {
++        if let Ok(mut first) = FIRST_RECOVERY_NOTICE.lock() {
++            if first.is_empty() { *first = message.text.chars().take(1024).collect(); }
++        }
++    }
+     if message.id_name == "shadowed-texture" {
+         note_shadow(&message.text);
+     }
+@@ -410,6 +419,20 @@ pub extern "C" fn nmb_device_work_stats(device: *const NmbDevice, out: *mut u64)
+     })
+ }
+ 
++/// Completed VkDevice replacements, not ordinary timeout/error counts.
++/// The accessor is an atomic snapshot: it must not call current(), lower work,
++/// recover a device, or wait on the completion thread that is asking.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_device_recovery_count(device: *const NmbDevice) -> u64 {
++    guard(0, || Ok(get(device)?.0.completed_recoveries()))
++}
++
++/// Process-wide first runtime recovery notice; diagnostic only, not an identity test.
++#[unsafe(no_mangle)]
++pub extern "C" fn nmb_first_recovery_notice(out: *mut c_char, size: usize) -> usize {
++    guard(0, || Ok(copy_out(&FIRST_RECOVERY_NOTICE.lock().map(|s| s.clone()).unwrap_or_default(), out, size)))
++}
++
+ /// The device's shader cache counts into the caller's 24 words (`nmb_device_shader_cache_detail` in the header): everything
+ /// `ShaderCacheStatistics` holds that tells whether the cache worked and why not.
+ #[unsafe(no_mangle)]
+diff --git a/RenderServerRecovery.h b/RenderServerRecovery.h
+new file mode 100644
+index 0000000..5afcf99
+--- /dev/null
++++ b/RenderServerRecovery.h
+@@ -0,0 +1,38 @@
++// SPDX-License-Identifier: MIT
++#pragma once
++#include <atomic>
++#include <stdint.h>
++#include <stddef.h>
++#include <stdio.h>
++
++// A VkDevice recovery leaves cached compositor resources on the old generation.
++// Only the render server is restarted, and concurrent failures request it once.
++class NativeRenderServerRecovery {
++    std::atomic<bool> requested_{false};
++public:
++    bool claim(bool renderServer, bool lostContext, uint64_t completedRecoveries) {
++        if (!renderServer || (!lostContext && !completedRecoveries)) return false;
++        return !requested_.exchange(true);
++    }
++};
++
++// One complete critical prefix per 88-byte trace record. Keep ASCII diagnostics
++// readable even when a UTF-8 label or control byte straddles a chunk boundary.
++// The caller's notice is bounded to 1024 bytes; no runtime/device lookup here.
++template<class Emit>
++unsigned nativeRenderRecoveryNoticeLines(const char *notice,Emit emit) {
++    if(!notice)return 0;
++    size_t length=0;while(length<1024 && notice[length])++length;
++    unsigned lines=0;
++    for(size_t at=0;at<length;at+=40) {
++        char chunk[41]={},line[89]={};
++        const size_t count=length-at<40?length-at:40;
++        for(size_t i=0;i<count;++i) {
++            const unsigned char c=(unsigned char)notice[at+i];
++            chunk[i]=c>=32 && c<=126?char(c):'?';
++        }
++        snprintf(line,sizeof line,"native-metal: GPU recovery detail[%u]: %s",lines,chunk);
++        emit(line);++lines;
++    }
++    return lines;
++}
+diff --git a/bridge/patches/0042-device-recovery-count-without-current.patch b/bridge/patches/0042-device-recovery-count-without-current.patch
+new file mode 100644
+index 0000000..a14f24c
+--- /dev/null
++++ b/bridge/patches/0042-device-recovery-count-without-current.patch
+@@ -0,0 +1,18 @@
++diff --git a/crates/metal2vulkan-runtime/src/device/line.rs b/crates/metal2vulkan-runtime/src/device/line.rs
++--- a/crates/metal2vulkan-runtime/src/device/line.rs
+++++ b/crates/metal2vulkan-runtime/src/device/line.rs
++@@ -605,6 +605,14 @@ impl std::ops::Deref for Current<'_> {
++ }
++ 
++ impl Device {
+++    /// Completed replacements of this device's lost Vulkan device. Unlike
+++    /// work_counts(), this snapshot never enters current(), lowers commands,
+++    /// waits for work or starts recovery, so completion callbacks may read it.
+++    /// This does not make resources of a previous generation usable.
+++    pub fn completed_recoveries(&self) -> u64 {
+++        self.line().lineage.recoveries.load(Ordering::Acquire)
+++    }
+++
++     /// No Metal counterpart: run the device's recovery from the loss of its `VkDevice` with no
++     /// GPU fault, as a real loss runs it, for tests of what survives one. The command buffers in
++     /// flight fail, the one of the oldest incomplete batch as the hang (`GpuHang`, counted against
+diff --git a/bridge/render_server_recovery_host.cpp b/bridge/render_server_recovery_host.cpp
+new file mode 100644
+index 0000000..6eba341
+--- /dev/null
++++ b/bridge/render_server_recovery_host.cpp
+@@ -0,0 +1,50 @@
++// SPDX-License-Identifier: MIT
++#include "../RenderServerRecovery.h"
++#include <assert.h>
++#include <thread>
++#include <vector>
++#include <stdio.h>
++#include <string>
++#include <cstring>
++
++int main() {
++    NativeRenderServerRecovery ordinary;
++    // Ordinary clients and healthy render-server failures must not consume it.
++    assert(!ordinary.claim(false, true, 1));
++    for (unsigned i=0; i<100; ++i) assert(!ordinary.claim(true, false, 0));
++    assert(ordinary.claim(true, true, 0)); // existing context-loss path
++    assert(!ordinary.claim(true, true, 0));
++
++    NativeRenderServerRecovery recovered;
++    std::atomic<unsigned> requests{0};
++    std::vector<std::thread> callers;
++    // A completed recovery without legacy error 11 is the regression case.
++    for (unsigned i=0; i<64; ++i) callers.emplace_back([&] {
++        if (recovered.claim(true, false, 1)) ++requests;
++    });
++    for (auto &thread:callers) thread.join();
++    assert(requests==1);
++    assert(!recovered.claim(true, true, 2));
++    NativeRenderServerRecovery client;
++    assert(!client.claim(false, false, 100));
++    assert(client.claim(true, false, 100));
++    // Each bounded record survives an 88-byte transport and carries its own
++    // critical prefix. Reassemble the payload to detect loss at chunk edges.
++    for(size_t length: {0u,1u,39u,40u,41u,88u,176u,1024u,1100u}) {
++        const std::string notice(length,'x');std::string rebuilt;unsigned lines=0;
++        const unsigned count=nativeRenderRecoveryNoticeLines(notice.c_str(),[&](const char *line) {
++            assert(std::strlen(line)<=88);
++            assert(std::strstr(line,"GPU recovery detail[")!=nullptr);
++            const char *payload=std::strstr(line,"]: ");assert(payload);
++            rebuilt+=payload+3;++lines;
++        });
++        assert(rebuilt==notice.substr(0,1024));
++        assert(count==lines && count==(length>1024?1024:length)/40+((length>1024?1024:length)%40!=0));
++    }
++    std::string sanitized;
++    nativeRenderRecoveryNoticeLines("a\n\xffz",[&](const char *line){sanitized=line;});
++    assert(sanitized.find("a??z")!=std::string::npos);
++    assert(nativeRenderRecoveryNoticeLines(nullptr,[](const char *){assert(false);})==0);
++    puts("PASS: bounded recovery detail records retain the critical prefix and payload across trace boundaries");
++    puts("PASS: recovery restart scope, healthy refusals, legacy loss and concurrent once-only requests");
++}

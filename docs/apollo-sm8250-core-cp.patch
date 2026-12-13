@@ -1,0 +1,1652 @@
+diff --git a/kits/Sm8250GpuProbe/GmuGxPower.h b/kits/Sm8250GpuProbe/GmuGxPower.h
+index 183f611..7b25230 100644
+--- a/kits/Sm8250GpuProbe/GmuGxPower.h
++++ b/kits/Sm8250GpuProbe/GmuGxPower.h
+@@ -113,6 +113,7 @@ struct GxPowerObservation;
+ 
+ struct GxReadySession {
+  bool (*onGxReady)(void *cookie, GxPowerObservation &obs, bool (*checkHealth)(void *), void *healthCookie, bool *retainResources);
++ void (*onAfterSlumber)(void *cookie, GxPowerObservation &obs, bool (*checkHealth)(void *), void *healthCookie, bool *retainResources);
+  void *cookie;
+ };
+ 
+@@ -338,7 +339,15 @@ release_gx:
+   bootObs.smmuHealthFailed = true;
+   if (ctx.stepResult == GxPowerPassed) ctx.stepResult = GxPowerSmmuFault;
+  }
+- return ctx.stepResult == GxPowerPassed;
++ if (ctx.readySession && ctx.readySession->onAfterSlumber) {
++  bool afterRetain = false;
++  ctx.readySession->onAfterSlumber(ctx.readySession->cookie, obs, checkHealth, healthCookie, &afterRetain);
++  if (afterRetain) {
++   *retainResources = true;
++   obs.clocksMustRetain = true;
++  }
++ }
++ return ctx.stepResult == GxPowerPassed && !obs.clocksMustRetain;
+ }
+ 
+ } // namespace detail
+diff --git a/kits/Sm8250GpuProbe/GpuCoreCp.h b/kits/Sm8250GpuProbe/GpuCoreCp.h
+new file mode 100644
+index 0000000..6407d71
+--- /dev/null
++++ b/kits/Sm8250GpuProbe/GpuCoreCp.h
+@@ -0,0 +1,688 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Bounded SM8250 A650 GPU context0 SMMU (bank 0, SIDs 0/1/1024/1025), a650_sqe.fw
++// microcode, CP init (CP_ME_INIT), ZAP secure-mode drop (CP_SET_SECURE_MODE),
++// CP_MEM_WRITE, and bounded 2D CP_BLIT verification under live GX power + GMU.
++#pragma once
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++#include "ArmSmmu4K.h"
++#include "ArmSmmu4KAudit.h"
++#include "ArmSmmu4KContext.h"
++#include "ArmSmmu4KProgram.h"
++#include "ArmSmmu4KStreams.h"
++#include "ArmSmmu4KTableMemory.h"
++#include "GmuGxPower.h"
++#include "ZapFullAuth.h"
++
++namespace sm8250gpu {
++
++constexpr unsigned CoreSmmuBank = 0u;
++constexpr unsigned CoreTablePoolPages = 16u;
++constexpr uint32_t CoreRingIova = 0x01000000u;
++constexpr uint32_t CoreRingBytes = 0x8000u;
++constexpr uint32_t CoreRingWords = CoreRingBytes / 4u;
++constexpr uint32_t CoreSqeIova = 0x01100000u;
++constexpr uint32_t CoreSqeBytes = 0x8000u;
++constexpr uint32_t CoreScratchIova = 0x01200000u;
++constexpr uint32_t CoreScratchBytes = 0x1000u;
++constexpr uint32_t CoreTargetIova = 0x10000000u;
++constexpr uint32_t CoreTargetWidth = 64u;
++constexpr uint32_t CoreTargetHeight = 64u;
++constexpr uint32_t CoreTargetRowBytes = 256u; // multiple of 64 bytes (64 px * 4 B)
++constexpr uint32_t CoreTargetBytes = CoreTargetRowBytes * CoreTargetHeight; // 0x4000
++
++constexpr uint32_t GbifHaltOffset = 4u * 0x45u;
++constexpr uint32_t GbifHaltAckOffset = 4u * 0x46u;
++
++constexpr uint32_t RbbmGbifClientQosCntlOffset = 4u * 0x0011u;
++constexpr uint32_t RbbmGbifHaltOffset = 4u * 0x0016u;
++constexpr uint32_t RbbmGbifHaltAckOffset = 4u * 0x0017u;
++constexpr uint32_t RbbmInterfaceHangIntCntlOffset = 4u * 0x001fu;
++constexpr uint32_t RbbmPerfctrCntlOffset = 4u * 0x0500u;
++constexpr uint32_t RbbmPerfctrGpuBusyMaskedOffset = 4u * 0x050bu;
++constexpr uint32_t CpRbCntlOffset = 4u * 0x0802u;
++constexpr uint32_t CpRbRptrOffset = 4u * 0x0806u;
++constexpr uint32_t CpRbWptrOffset = 4u * 0x0807u;
++constexpr uint32_t CpSqeCntlOffset = 4u * 0x0808u;
++constexpr uint32_t CpHwFaultOffset = 4u * 0x0821u;
++constexpr uint32_t CpInterruptStatusOffset = 4u * 0x0823u;
++constexpr uint32_t CpProtectStatusOffset = 4u * 0x0824u;
++constexpr uint32_t CpSqeInstrBaseOffset = 4u * 0x0830u;
++constexpr uint32_t CpAprivCntlOffset = 4u * 0x0844u;
++constexpr uint32_t CpProtectCntlOffset = 4u * 0x084fu;
++constexpr uint32_t CpProtectBaseOffset = 4u * 0x0850u;
++constexpr uint32_t CpRoqThresholds1Offset = 4u * 0x08c1u;
++constexpr uint32_t CpRoqThresholds2Offset = 4u * 0x08c2u;
++constexpr uint32_t CpMemPoolSizeOffset = 4u * 0x08c3u;
++constexpr uint32_t CpAhbCntlOffset = 4u * 0x098du;
++constexpr uint32_t UcheWriteRangeMaxOffset = 4u * 0x0e05u;
++constexpr uint32_t UcheWriteThruBaseOffset = 4u * 0x0e07u;
++constexpr uint32_t UcheTrapBaseOffset = 4u * 0x0e09u;
++constexpr uint32_t UcheCacheWaysOffset = 4u * 0x0e17u;
++constexpr uint32_t UcheFilterCntlOffset = 4u * 0x0e18u;
++constexpr uint32_t UcheClientPfOffset = 4u * 0x0e19u;
++constexpr uint32_t PcDbgEcoCntlOffset = 4u * 0x9e00u;
++constexpr uint32_t RbbmSecvidTsbTrustedBaseOffset = 4u * 0xf800u;
++constexpr uint32_t RbbmSecvidTsbTrustedSizeOffset = 4u * 0xf802u;
++constexpr uint32_t RbbmSecvidTsbCntlOffset = 4u * 0xf803u;
++
++struct CoreCpIo {
++ void *cookie;
++ GxPowerIo gxIo;
++ ZapFullIo zapIo;
++ const uint8_t *zapMdt;
++ size_t zapMdtBytes;
++ const uint8_t *zapSeg;
++ size_t zapSegBytes;
++ const uint8_t *sqeFw;
++ size_t sqeFwBytes;
++ size_t pageSize;
++ bool (*writeGpu32)(void *, uint32_t offset, uint32_t value);
++ bool (*writeCoreFaultS2cr)(void *, unsigned slot, uint32_t value);
++ bool (*allocPool)(void *, size_t bytes, uint64_t *physical, void **mapping);
++ bool (*allocData)(void *, unsigned index, size_t bytes, uint64_t *physical, void **mapping);
++ bool (*setNonCacheable)(void *, uint64_t physical, size_t bytes, bool nonCacheable);
++ bool (*releaseData)(void *, unsigned index);
++ bool (*releasePool)(void *);
++ bool (*setBank0Owned)(void *healthCookie, bool owned);
++};
++
++enum CoreCpResult {
++ CoreCpInvalid = -1,
++ CoreCpSmmuFailed = -2,
++ CoreCpGxFailed = -3,
++ CoreCpZapFailed = -4,
++ CoreCpSqeTimeout = -5,
++ CoreCpMeInitFailed = -6,
++ CoreCpSecureModeFailed = -7,
++ CoreCpMemWriteFailed = -8,
++ CoreCpBlitFailed = -9,
++ CoreCpFaultObserved = -10,
++ CoreCpTeardownUncertain = -11,
++ CoreCpPassed = 1
++};
++
++struct CoreCpObservation {
++ GxPowerObservation gx;
++ GxPowerResult gxResult;
++ ZapFullObservation zap;
++ ZapFullResult zapResult;
++ uint32_t sqeVersion;
++ uint64_t tablePoolPhys;
++ uint64_t dataPhys[4];
++ ArmSmmu4KProgramResult program;
++ ArmSmmu4KAuditResult audit;
++ ArmSmmu4KStreamResult checkStreams, attach, faultStreams;
++ ArmSmmu4KProgramResult disable;
++ uint32_t cpSqeRptrAfterBoot, cpHwFault, cpProtectStatus, rbbmStatusAfterBoot;
++ uint32_t scratchWord0, scratchEventColor, scratchEventCache;
++ uint32_t pixelTopLeft, pixelMiddle, pixelBottomRight;
++ uint32_t rbbmStatusAfterBlit, cb0FsrAfterRun, cb0FsrAfterDisable;
++ bool coreTableAudited, bank0Attached, zapPassed;
++ bool sqeAlive, meInitOk, secureModeZeroOk, memWriteOk, blitOk;
++ bool busHalted, bank0Disabled, bank0TablesReleased, clocksMustRetain;
++};
++
++namespace detail {
++
++inline uint32_t oddParity(uint32_t v) {
++ return (0x9669u >> (0xfu & (v ^ (v >> 4) ^ (v >> 8) ^ (v >> 12) ^ (v >> 16) ^ (v >> 20) ^ (v >> 24) ^ (v >> 28)))) & 1u;
++}
++
++inline uint32_t pm4Type7Header(uint32_t opcode, uint32_t payloadWords) {
++ return (7u << 28) | payloadWords | (oddParity(payloadWords) << 15) | (opcode << 16) | (oddParity(opcode) << 23);
++}
++
++inline uint32_t pm4Type4Header(uint32_t regWord, uint32_t count) {
++ return (4u << 28) | count | (oddParity(count) << 7) | (regWord << 8) | (oddParity(regWord) << 27);
++}
++
++inline bool writeGpu64(const CoreCpIo &io, uint32_t offset, uint64_t value) {
++ return io.writeGpu32(io.cookie, offset, uint32_t(value)) &&
++        io.writeGpu32(io.cookie, offset + 4u, uint32_t(value >> 32));
++}
++
++struct CoreSessionCtx {
++ const CoreCpIo *io;
++ CoreCpObservation *obs;
++ CoreCpResult stepResult;
++ void *tablePoolMapping;
++ void *dataMapping[4];
++ size_t dataBytes[4];
++ bool dataNc[4];
++ ArmSmmu4KRange ranges[4];
++ ArmSmmu4KConfig smmuCfg;
++ ArmSmmu4KResult buildRes;
++ ArmSmmu4KContextConfig ctxCfg;
++ ArmSmmu4KStreamState streamState;
++ bool bank0MayBeActive;
++ bool streamsMayBeAttached;
++ bool coreUsedBus;
++ bool coreStuck;
++ uint32_t ringAt;
++};
++
++inline bool teardownCoreBank0(CoreSessionCtx &ctx, bool (*checkHealth)(void *), void *healthCookie) {
++ const CoreCpIo &io = *ctx.io;
++ const auto &smmuIo = io.gxIo.gmuIo.leaseIo.smmuIo;
++ auto &obs = *ctx.obs;
++ bool safe = true;
++
++ if (ctx.streamsMayBeAttached && ctx.streamState.attached && !ctx.streamState.poisoned) {
++  if (ArmSmmu4KFaultStreams(&smmuIo, &ctx.streamState, &obs.faultStreams) != ArmSmmu4KSuccess ||
++      ctx.streamState.attached || ctx.streamState.poisoned || obs.faultStreams.streams_faulted != 4u) {
++   safe = false;
++  }
++ } else if (ctx.streamsMayBeAttached && ctx.streamState.poisoned) {
++  safe = false;
++ }
++
++ if (ctx.bank0MayBeActive) {
++  if (obs.program.must_retain_tables && !obs.bank0Attached) safe = false;
++  if (ArmSmmu4KDisableOwnedContext(&smmuIo, CoreSmmuBank, &ctx.ctxCfg, 1000u, &obs.disable) != ArmSmmu4KSuccess ||
++      !obs.disable.disabled_verified || !obs.disable.tlb_synchronized || obs.disable.must_retain_tables) {
++   safe = false;
++  } else {
++   obs.bank0Disabled = true;
++  }
++ }
++
++ SmmuAuxSnapshot snap = {};
++ if (!io.gxIo.gmuIo.leaseIo.readAux(io.gxIo.gmuIo.leaseIo.cookie, &snap)) {
++  safe = false;
++ } else {
++  obs.cb0FsrAfterDisable = snap.fsr[CoreSmmuBank];
++  if (snap.sgfsr || (snap.fsr[CoreSmmuBank] & SmmuFaultMask) || (snap.sctlr[CoreSmmuBank] & 1u)) {
++   safe = false;
++  }
++ }
++
++ if (io.setBank0Owned) (void)io.setBank0Owned(healthCookie, false);
++ (void)checkHealth;
++
++ if (safe) {
++  for (unsigned i = 0; i < 4u; ++i) {
++   if (ctx.dataNc[i]) {
++    if (!io.setNonCacheable(io.cookie, obs.dataPhys[i], ctx.dataBytes[i], false)) {
++     safe = false;
++     continue;
++    }
++    ctx.dataNc[i] = false;
++   }
++   if (ctx.dataMapping[i] && !io.releaseData(io.cookie, i)) safe = false;
++   ctx.dataMapping[i] = nullptr;
++  }
++  if (ctx.tablePoolMapping && !io.releasePool(io.cookie)) safe = false;
++  ctx.tablePoolMapping = nullptr;
++  if (safe) obs.bank0TablesReleased = true;
++ }
++ return safe;
++}
++
++inline bool runCoreOnGxReady(void *cookie, GxPowerObservation &,
++                             bool (*checkHealth)(void *), void *healthCookie,
++                             bool *retainResources) {
++ auto &ctx = *static_cast<CoreSessionCtx *>(cookie);
++ const CoreCpIo &io = *ctx.io;
++ const auto &smmuIo = io.gxIo.gmuIo.leaseIo.smmuIo;
++ const auto &tblIo = io.gxIo.gmuIo.leaseIo.tableIo;
++ auto &obs = *ctx.obs;
++ *retainResources = false;
++ ctx.stepResult = CoreCpPassed;
++
++ static constexpr uint32_t ringBytesArr[4] = {
++  CoreRingBytes, CoreSqeBytes, CoreScratchBytes, CoreTargetBytes
++ };
++ static constexpr uint32_t iovas[4] = {
++  CoreRingIova, CoreSqeIova, CoreScratchIova, CoreTargetIova
++ };
++ static constexpr unsigned perms[4] = {
++  ArmSmmu4KRead | ArmSmmu4KWrite | ArmSmmu4KPrivileged,
++  ArmSmmu4KRead | ArmSmmu4KExecute,
++  ArmSmmu4KRead | ArmSmmu4KWrite | ArmSmmu4KPrivileged,
++  ArmSmmu4KRead | ArmSmmu4KWrite
++ };
++ static const ArmSmmu4KStream coreStreams[4] = {
++  {0u, 0u}, {3u, 1u}, {4u, 1024u}, {5u, 1025u}
++ };
++
++ // 1. Allocate NC 4K pool + 4 GPU buffers and build/audit bank 0 page tables.
++ const size_t poolBytes = size_t(CoreTablePoolPages) * 4096u;
++ if (!io.allocPool(io.cookie, poolBytes, &obs.tablePoolPhys, &ctx.tablePoolMapping) ||
++     !ctx.tablePoolMapping || !obs.tablePoolPhys || (obs.tablePoolPhys & 4095u) ||
++     obs.tablePoolPhys >= (UINT64_C(1) << 36) || poolBytes > (UINT64_C(1) << 36) - obs.tablePoolPhys) {
++  ctx.stepResult = CoreCpSmmuFailed;
++  return false;
++ }
++ memset(ctx.tablePoolMapping, 0, poolBytes);
++
++ for (unsigned i = 0; i < 4u; ++i) {
++  ctx.dataBytes[i] = ringBytesArr[i];
++  if (!io.allocData(io.cookie, i, ctx.dataBytes[i], &obs.dataPhys[i], &ctx.dataMapping[i]) ||
++      !ctx.dataMapping[i] || !obs.dataPhys[i] || (obs.dataPhys[i] & 4095u) ||
++      obs.dataPhys[i] >= (UINT64_C(1) << 36) || ctx.dataBytes[i] > (UINT64_C(1) << 36) - obs.dataPhys[i] ||
++      !io.setNonCacheable(io.cookie, obs.dataPhys[i], ctx.dataBytes[i], true)) {
++   ctx.stepResult = CoreCpSmmuFailed;
++   return false;
++  }
++  ctx.dataNc[i] = true;
++  memset(ctx.dataMapping[i], 0, ctx.dataBytes[i]);
++  ctx.ranges[i] = {iovas[i], obs.dataPhys[i], ctx.dataBytes[i], perms[i], 0u, 2u};
++ }
++ // Copy a650_sqe.fw payload (skip 4-byte header word).
++ if (io.sqeFwBytes <= 8u || io.sqeFwBytes - 4u > CoreSqeBytes) {
++  ctx.stepResult = CoreCpSmmuFailed;
++  return false;
++ }
++ memcpy(ctx.dataMapping[1], io.sqeFw + 4u, io.sqeFwBytes - 4u);
++ {
++  uint32_t sqeWord0 = 0;
++  memcpy(&sqeWord0, io.sqeFw + 4u, 4u);
++  obs.sqeVersion = sqeWord0 & 0xfffu;
++ }
++ for (unsigned i = 0; i < 4u; ++i) {
++  if (!tblIo.cleanInvalidate(tblIo.cookie, ctx.dataMapping[i], ctx.dataBytes[i])) {
++   ctx.stepResult = CoreCpSmmuFailed;
++   return false;
++  }
++ }
++
++ uint32_t id0 = 0, id1 = 0, id2 = 0;
++ if (!tblIo.readIds(tblIo.cookie, &id0, &id1, &id2) || !validGmuGeometry(id0, id1, id2)) {
++  ctx.stepResult = CoreCpSmmuFailed;
++  return false;
++ }
++ ctx.smmuCfg = {GmuInputBits, GmuOutputBits, obs.tablePoolPhys, 64u};
++ if (ArmSmmu4KBuild(&ctx.smmuCfg, ctx.ranges, 4u, static_cast<uint64_t *>(ctx.tablePoolMapping),
++                    CoreTablePoolPages, &ctx.buildRes) != ArmSmmu4KSuccess ||
++     !tblIo.cleanInvalidate(tblIo.cookie, ctx.tablePoolMapping, poolBytes)) {
++  ctx.stepResult = CoreCpSmmuFailed;
++  return false;
++ }
++ ctx.ctxCfg = {&ctx.smmuCfg, nullptr, &ctx.buildRes, nullptr, id0, id2, 0u, 0u, 0u, 0u, 0u};
++
++ {
++  ArmSmmu4KTableMemory tableMem = {};
++  tableMem.count = 1u;
++  tableMem.pools[0] = {static_cast<const volatile uint64_t *>(ctx.tablePoolMapping), obs.tablePoolPhys, CoreTablePoolPages};
++  ArmSmmu4KTableIo auditIo = {};
++  unsigned char visited[CoreTablePoolPages] = {};
++  ArmSmmu4KAuditRegion lowerAudit = {ctx.ranges, 4u, CoreTablePoolPages, CoreTablePoolPages * 512u, visited, sizeof(visited)};
++  ArmSmmu4KAuditConfig auditCfg = {auditIo, &lowerAudit, nullptr};
++  if (ArmSmmu4KBindTableMemory(&tableMem, &auditCfg.io) != ArmSmmu4KSuccess ||
++      ArmSmmu4KAuditDeclaredContext(&ctx.ctxCfg, &auditCfg, &obs.audit) != ArmSmmu4KSuccess ||
++      !obs.audit.complete) {
++   ctx.stepResult = CoreCpSmmuFailed;
++   return false;
++  }
++  obs.coreTableAudited = true;
++ }
++
++ // 2. Check bank 0 & slots {0, 3, 4, 5} quiet, mark Bank 0 owned cleanly, fault+program+attach.
++ {
++  SmmuAuxSnapshot snap = {};
++  if (!io.gxIo.gmuIo.leaseIo.readAux(io.gxIo.gmuIo.leaseIo.cookie, &snap) ||
++      (snap.sctlr[CoreSmmuBank] & 1u) || (snap.fsr[CoreSmmuBank] & SmmuFaultMask) || snap.sgfsr) {
++   ctx.stepResult = CoreCpSmmuFailed;
++   return false;
++  }
++  for (const auto &st : coreStreams) {
++   if (snap.smr[st.slot] & (1u << 31)) {
++    ctx.stepResult = CoreCpSmmuFailed;
++    return false;
++   }
++  }
++ }
++ if (io.setBank0Owned && !io.setBank0Owned(healthCookie, true)) {
++  ctx.stepResult = CoreCpSmmuFailed;
++  return false;
++ }
++ for (const auto &st : coreStreams) {
++  if (!io.writeCoreFaultS2cr(io.cookie, st.slot, SmmuS2crFault)) {
++   ctx.stepResult = CoreCpSmmuFailed;
++   return false;
++  }
++ }
++ if (ArmSmmu4KCheckFaultedStreams(&smmuIo, coreStreams, 4u, CoreSmmuBank, &obs.checkStreams) != ArmSmmu4KSuccess) {
++  ctx.stepResult = CoreCpSmmuFailed;
++  return false;
++ }
++ ctx.bank0MayBeActive = true;
++ if (ArmSmmu4KProgramDisabledContext(&smmuIo, CoreSmmuBank, &ctx.ctxCfg, 1000u, &obs.program) != ArmSmmu4KSuccess) {
++  ctx.stepResult = CoreCpSmmuFailed;
++  return false;
++ }
++ {
++  ArmSmmu4KTableMemory tableMem = {};
++  tableMem.count = 1u;
++  tableMem.pools[0] = {static_cast<const volatile uint64_t *>(ctx.tablePoolMapping), obs.tablePoolPhys, CoreTablePoolPages};
++  ArmSmmu4KTableIo auditIo = {};
++  unsigned char visited[CoreTablePoolPages] = {};
++  ArmSmmu4KAuditRegion lowerAudit = {ctx.ranges, 4u, CoreTablePoolPages, CoreTablePoolPages * 512u, visited, sizeof(visited)};
++  ArmSmmu4KAuditConfig auditCfg = {auditIo, &lowerAudit, nullptr};
++  if (ArmSmmu4KBindTableMemory(&tableMem, &auditCfg.io) != ArmSmmu4KSuccess ||
++      ArmSmmu4KObserveAuditedContext(&smmuIo, CoreSmmuBank, &ctx.ctxCfg, &auditCfg, &obs.audit) != ArmSmmu4KSuccess ||
++      !obs.audit.complete) {
++   ctx.stepResult = CoreCpSmmuFailed;
++   return false;
++  }
++ }
++ ctx.streamsMayBeAttached = true;
++ if (ArmSmmu4KAttachStreams(&smmuIo, &ctx.streamState, coreStreams, 4u, CoreSmmuBank, &ctx.ctxCfg, &obs.attach) != ArmSmmu4KSuccess) {
++  ctx.stepResult = CoreCpSmmuFailed;
++  return false;
++ }
++ obs.bank0Attached = true;
++ if (!checkHealth(healthCookie)) {
++  ctx.stepResult = CoreCpFaultObserved;
++  return false;
++ }
++
++ // 3. Load and authenticate ZAP via TrustZone PAS13 (no pre-shutdown; leaves ZAP running).
++ obs.zapResult = runZapFullAuth(io.zapIo, io.zapMdt, io.zapMdtBytes, io.zapSeg, io.zapSegBytes, io.pageSize, false, obs.zap);
++ if (obs.zapResult != ZapFullPassed || !obs.zap.authenticated) {
++  ctx.stepResult = CoreCpZapFailed;
++  return false;
++ }
++ obs.zapPassed = true;
++
++ // 4. Program A650 GPU registers + cp_protect + SQE/ring addresses and start SQE.
++ static constexpr uint32_t addrModes[12] = {
++  0x0842u, 0x0c01u, 0x8601u, 0x8e05u, 0x9e01u, 0xbe05u, 0xa601u, 0x9601u, 0x0e00u, 0xae01u, 0xb601u, 0xf810u
++ };
++ auto protRdOnly = [](uint32_t r, uint32_t l) -> uint32_t { return ((l & 0x3fffu) << 18) | (r & 0x3ffffu); };
++ auto protNoRdWr = [&](uint32_t r, uint32_t l) -> uint32_t { return (1u << 31) | protRdOnly(r, l); };
++ const uint32_t a650Protect[38] = {
++  protRdOnly(0x00000u, 0x04ffu), protRdOnly(0x00501u, 0x0005u), protRdOnly(0x0050bu, 0x02f4u),
++  protNoRdWr(0x0050eu, 0x0000u), protNoRdWr(0x00510u, 0x0000u), protNoRdWr(0x00534u, 0x0000u),
++  protNoRdWr(0x00800u, 0x0082u), protNoRdWr(0x008a0u, 0x0008u), protNoRdWr(0x008abu, 0x0024u),
++  protRdOnly(0x008deu, 0x00aeu), protNoRdWr(0x00900u, 0x004du), protNoRdWr(0x0098du, 0x0272u),
++  protNoRdWr(0x00e00u, 0x0001u), protNoRdWr(0x00e03u, 0x000cu), protNoRdWr(0x03c00u, 0x00c3u),
++  protRdOnly(0x03cc4u, 0x1fffu), protNoRdWr(0x08630u, 0x01cfu), protNoRdWr(0x08e00u, 0x0000u),
++  protNoRdWr(0x08e08u, 0x0000u), protNoRdWr(0x08e50u, 0x001fu), protNoRdWr(0x08e80u, 0x027fu),
++  protNoRdWr(0x09624u, 0x01dbu), protNoRdWr(0x09e60u, 0x0011u), protNoRdWr(0x09e78u, 0x0187u),
++  protNoRdWr(0x0a630u, 0x01cfu), protNoRdWr(0x0ae02u, 0x0000u), protNoRdWr(0x0ae50u, 0x032fu),
++  protNoRdWr(0x0b604u, 0x0000u), protNoRdWr(0x0b608u, 0x0007u), protNoRdWr(0x0be02u, 0x0001u),
++  protNoRdWr(0x0be20u, 0x17dfu), protNoRdWr(0x0f000u, 0x0bffu), protRdOnly(0x0fc00u, 0x1fffu),
++  protNoRdWr(0x18400u, 0x1fffu), protNoRdWr(0x1a800u, 0x1fffu), protNoRdWr(0x1f400u, 0x0443u),
++  protRdOnly(0x1f844u, 0x007bu), protNoRdWr(0x1f887u, 0x001bu),
++ };
++
++ bool regOk =
++  io.gxIo.gmuIo.writeGbif32(io.gxIo.gmuIo.cookie, GbifHaltOffset, 0u) &&
++  io.writeGpu32(io.cookie, RbbmGbifHaltOffset, 0u) &&
++  io.writeGpu32(io.cookie, RbbmSecvidTsbCntlOffset, 0u) &&
++  writeGpu64(io, RbbmSecvidTsbTrustedBaseOffset, 0ULL) &&
++  io.writeGpu32(io.cookie, RbbmSecvidTsbTrustedSizeOffset, 0u);
++ for (unsigned i = 0; regOk && i < 12u; ++i) {
++  regOk = io.writeGpu32(io.cookie, 4u * addrModes[i], 1u);
++ }
++ regOk = regOk &&
++  io.writeGpu32(io.cookie, RbbmGbifClientQosCntlOffset, 3u) &&
++  io.writeGpu32(io.cookie, RbbmPerfctrGpuBusyMaskedOffset, 0xffffffffu) &&
++  writeGpu64(io, UcheWriteRangeMaxOffset, 0x0001fffffffff000ull + 0xfc0ull) &&
++  writeGpu64(io, UcheTrapBaseOffset, 0x0001fffffffff000ull) &&
++  writeGpu64(io, UcheWriteThruBaseOffset, 0x0001fffffffff000ull) &&
++  io.writeGpu32(io.cookie, UcheFilterCntlOffset, 0x804u) &&
++  io.writeGpu32(io.cookie, UcheCacheWaysOffset, 0x4u) &&
++  io.writeGpu32(io.cookie, CpRoqThresholds2Offset, 0x02000140u) &&
++  io.writeGpu32(io.cookie, CpRoqThresholds1Offset, 0x8040362cu) &&
++  io.writeGpu32(io.cookie, CpMemPoolSizeOffset, 128u) &&
++  io.writeGpu32(io.cookie, PcDbgEcoCntlOffset, 0x00300200u) &&
++  io.writeGpu32(io.cookie, CpAhbCntlOffset, 1u) &&
++  io.writeGpu32(io.cookie, RbbmPerfctrCntlOffset, 1u) &&
++  io.writeGpu32(io.cookie, 4u * 0x8e08u, (1u << 11) | (1u << 4) | (3u << 1)) &&
++  io.writeGpu32(io.cookie, 4u * 0xb604u, 3u << 1) &&
++  io.writeGpu32(io.cookie, 4u * 0xae02u, (2u << 4) | (3u << 1)) &&
++  io.writeGpu32(io.cookie, 4u * 0x0e01u, 3u << 21) &&
++  io.writeGpu32(io.cookie, 4u * 0x0534u, 1u) &&
++  io.writeGpu32(io.cookie, RbbmInterfaceHangIntCntlOffset, (1u << 30) | 0x1fffffu) &&
++  io.writeGpu32(io.cookie, UcheClientPfOffset, (1u << 7) | 1u) &&
++  io.writeGpu32(io.cookie, CpAprivCntlOffset, (1u << 6) | (1u << 5) | (1u << 3) | (1u << 2) | (1u << 1)) &&
++  io.writeGpu32(io.cookie, CpProtectCntlOffset, (1u << 0) | (1u << 1) | (1u << 3));
++ for (unsigned i = 0; regOk && i < 38u; ++i) {
++  regOk = io.writeGpu32(io.cookie, CpProtectBaseOffset + 4u * i, a650Protect[i]);
++ }
++ regOk = regOk &&
++  io.writeGpu32(io.cookie, CpProtectBaseOffset + 4u * 47u, protNoRdWr(0x1f8c0u, 0u)) &&
++  writeGpu64(io, CpSqeInstrBaseOffset, CoreSqeIova) &&
++  writeGpu64(io, CpRbBaseOffset, CoreRingIova) &&
++  io.writeGpu32(io.cookie, CpRbCntlOffset, 12u | (2u << 8) | (1u << 27));
++ if (!regOk) {
++  ctx.stepResult = CoreCpSmmuFailed;
++  return false;
++ }
++
++ ctx.coreUsedBus = true;
++ if (!io.writeGpu32(io.cookie, CpSqeCntlOffset, 1u)) {
++  ctx.stepResult = CoreCpSqeTimeout;
++  return false;
++ }
++ for (unsigned d = 0; d < 200u; ++d) io.gxIo.delayUs(io.gxIo.gmuIo.cookie, 100u);
++ (void)io.gxIo.readGpu32(io.gxIo.gmuIo.cookie, RbbmStatusOffset, &obs.rbbmStatusAfterBoot);
++ (void)io.gxIo.readGpu32(io.gxIo.gmuIo.cookie, CpHwFaultOffset, &obs.cpHwFault);
++ (void)io.gxIo.readGpu32(io.gxIo.gmuIo.cookie, CpProtectStatusOffset, &obs.cpProtectStatus);
++ (void)io.gxIo.readGpu32(io.gxIo.gmuIo.cookie, CpRbRptrOffset, &obs.cpSqeRptrAfterBoot);
++ if (!checkHealth(healthCookie)) {
++  ctx.stepResult = CoreCpFaultObserved;
++  goto halt_bus;
++ }
++ obs.sqeAlive = true;
++
++ {
++  auto *ringWords = static_cast<uint32_t *>(ctx.dataMapping[0]);
++  auto pushWord = [&](uint32_t w) {
++   ringWords[ctx.ringAt] = w;
++   ctx.ringAt = (ctx.ringAt + 1u) % CoreRingWords;
++  };
++  auto pushCmd = [&](uint32_t op, uint32_t nwords) { pushWord(pm4Type7Header(op, nwords)); };
++  auto pushReg = [&](uint32_t regWord, uint32_t val) {
++   pushWord(pm4Type4Header(regWord, 1u));
++   pushWord(val);
++  };
++  auto runRing = [&]() -> bool {
++   if (!tblIo.cleanInvalidate(tblIo.cookie, ctx.dataMapping[0], CoreRingBytes) ||
++       !io.writeGpu32(io.cookie, CpRbWptrOffset, ctx.ringAt)) {
++    return false;
++   }
++   uint32_t rptr = ~0u, st = ~0u;
++   for (unsigned i = 0; i < 20000u; ++i) {
++    io.gxIo.delayUs(io.gxIo.gmuIo.cookie, 100u);
++    (void)io.gxIo.readGpu32(io.gxIo.gmuIo.cookie, CpRbRptrOffset, &rptr);
++    (void)io.gxIo.readGpu32(io.gxIo.gmuIo.cookie, RbbmStatusOffset, &st);
++    if (rptr == ctx.ringAt && !(st & ~1u)) break;
++    if ((i % 50u) == 49u && !checkHealth(healthCookie)) {
++     ctx.coreStuck = true;
++     return false;
++    }
++   }
++   (void)io.gxIo.readGpu32(io.gxIo.gmuIo.cookie, CpHwFaultOffset, &obs.cpHwFault);
++   (void)io.gxIo.readGpu32(io.gxIo.gmuIo.cookie, CpProtectStatusOffset, &obs.cpProtectStatus);
++   obs.rbbmStatusAfterBlit = st;
++   if (!checkHealth(healthCookie) || rptr != ctx.ringAt || (st & ~1u) || obs.cpHwFault || obs.cpProtectStatus) {
++    ctx.coreStuck = true;
++    return false;
++   }
++   return true;
++  };
++
++  // 5. CP_ME_INIT (8 words).
++  pushCmd(0x48u, 8u);
++  pushWord(0x0000002fu);
++  pushWord(0x00000003u);
++  pushWord(0x20000000u);
++  for (unsigned z = 0; z < 5u; ++z) pushWord(0u);
++  if (!runRing()) {
++   ctx.stepResult = CoreCpMeInitFailed;
++   goto halt_bus;
++  }
++  obs.meInitOk = true;
++
++  // 6. CP_SET_SECURE_MODE(0) (tests real ZAP handshake!).
++  pushCmd(0x66u, 1u);
++  pushWord(0u);
++  if (!runRing()) {
++   ctx.stepResult = CoreCpSecureModeFailed;
++   goto halt_bus;
++  }
++  obs.secureModeZeroOk = true;
++
++  // 7. CP_MEM_WRITE -> 0x600dc0de at CORE_SCRATCH_ADDRESS.
++  pushCmd(0x3du, 3u);
++  pushWord(CoreScratchIova);
++  pushWord(0u);
++  pushWord(0x600dc0deu);
++  if (!runRing() ||
++      !tblIo.cleanInvalidate(tblIo.cookie, ctx.dataMapping[2], CoreScratchBytes)) {
++   ctx.stepResult = CoreCpMemWriteFailed;
++   goto halt_bus;
++  }
++  auto *scratch = static_cast<const volatile uint32_t *>(ctx.dataMapping[2]);
++  obs.scratchWord0 = scratch[0];
++  if (obs.scratchWord0 != 0x600dc0deu) {
++   ctx.stepResult = CoreCpMemWriteFailed;
++   goto halt_bus;
++  }
++  obs.memWriteOk = true;
++
++  // 8. Bounded 2D solid-fill CP_BLIT (orange BGRA 00 80 ff ff) + color/cache flush events.
++  pushCmd(0x65u, 1u); // CP_SET_MARKER
++  pushWord(12u);      // 2D blits follow
++  pushReg(0x8e07u, ((3u * 0x10000u) >> 12) << 23); // RB_CCU_CNTL_BYPASS
++  pushReg(0x8405u, 0u); // GRAS_2D_DST_TL
++  pushReg(0x8406u, (CoreTargetWidth - 1u) | ((CoreTargetHeight - 1u) << 16)); // GRAS_2D_DST_BR
++  pushReg(0x8c2cu, 255u); // RB_2D_SRC_SOLID_C0 (R)
++  pushReg(0x8c2du, 128u); // G
++  pushReg(0x8c2eu, 0u);   // B
++  pushReg(0x8c2fu, 255u); // A
++  constexpr uint32_t blitCntl = (1u << 7) | (0x30u << 8) | (0xfu << 20) | (0x10u << 24);
++  pushReg(0x8c00u, blitCntl); // RB_2D_BLIT_CNTL
++  pushReg(0x8400u, blitCntl); // GRAS_2D_BLIT_CNTL
++  pushReg(0xacc0u, 1u | (0x30u << 3) | (0xfu << 12)); // SP_2D_DST_FORMAT
++  pushReg(0x8c01u, 0u); // RB_2D_PIXEL_CNTL
++  pushReg(0x8c17u, 0x30u | (1u << 10)); // RB_2D_DST_INFO BGRA linear
++  pushReg(0x8c18u, CoreTargetIova); // RB_2D_DST lo
++  pushReg(0x8c19u, 0u); // RB_2D_DST hi
++  pushReg(0x8c1au, CoreTargetRowBytes >> 6); // RB_2D_DST_PITCH
++  pushCmd(0x26u, 0u); // CP_WAIT_FOR_IDLE
++  pushCmd(0x2cu, 1u); // CP_BLIT
++  pushWord(3u);
++  pushCmd(0x46u, 4u); // CP_EVENT_WRITE FLUSH_COLOR
++  pushWord(0x1du);
++  pushWord(CoreScratchIova + 32u);
++  pushWord(0u);
++  pushWord(0x0c0c0c0cu);
++  pushCmd(0x46u, 4u); // CP_EVENT_WRITE CACHE_FLUSH
++  pushWord(0x04u);
++  pushWord(CoreScratchIova + 16u);
++  pushWord(0u);
++  pushWord(0x0d0e0d0eu);
++  pushCmd(0x26u, 0u); // CP_WAIT_FOR_IDLE
++  if (!runRing() ||
++      !tblIo.cleanInvalidate(tblIo.cookie, ctx.dataMapping[2], CoreScratchBytes) ||
++      !tblIo.cleanInvalidate(tblIo.cookie, ctx.dataMapping[3], CoreTargetBytes)) {
++   ctx.stepResult = CoreCpBlitFailed;
++   goto halt_bus;
++  }
++  obs.scratchEventColor = scratch[8];
++  obs.scratchEventCache = scratch[4];
++  auto *px = static_cast<const volatile uint32_t *>(ctx.dataMapping[3]);
++  const uint32_t rowWords = CoreTargetRowBytes / 4u;
++  obs.pixelTopLeft = px[0];
++  obs.pixelMiddle = px[(CoreTargetHeight / 2u) * rowWords + (CoreTargetWidth / 2u)];
++  obs.pixelBottomRight = px[(CoreTargetHeight - 1u) * rowWords + (CoreTargetWidth - 1u)];
++  // Little-endian BGRA (B=00, G=80, R=ff, A=ff) = 0xffff8000.
++  if (obs.scratchEventColor != 0x0c0c0c0cu || obs.scratchEventCache != 0x0d0e0d0eu ||
++      obs.pixelTopLeft != 0xffff8000u || obs.pixelMiddle != 0xffff8000u || obs.pixelBottomRight != 0xffff8000u) {
++   ctx.stepResult = CoreCpBlitFailed;
++   goto halt_bus;
++  }
++  obs.blitOk = true;
++ }
++
++halt_bus:
++ if (ctx.coreUsedBus) {
++  bool haltOk = true;
++  if (ctx.coreStuck) {
++   haltOk = io.writeGpu32(io.cookie, RbbmGbifHaltOffset, 1u);
++   for (unsigned i = 0; haltOk && i < 10000u; ++i) {
++    uint32_t ack = 0;
++    if (io.gxIo.readGpu32(io.gxIo.gmuIo.cookie, RbbmGbifHaltAckOffset, &ack) && (ack & 1u)) break;
++    if (i == 9999u) haltOk = false;
++   }
++  }
++  bool h1 = io.gxIo.gmuIo.writeGbif32(io.gxIo.gmuIo.cookie, GbifHaltOffset, 1u);
++  for (unsigned i = 0; h1 && i < 10000u; ++i) {
++   uint32_t ack = 0;
++   if (io.gxIo.gmuIo.readGbif32(io.gxIo.gmuIo.cookie, GbifHaltAckOffset, &ack) && (ack & 1u)) break;
++   if (i == 9999u) h1 = false;
++  }
++  bool h2 = io.gxIo.gmuIo.writeGbif32(io.gxIo.gmuIo.cookie, GbifHaltOffset, 2u);
++  for (unsigned i = 0; h2 && i < 10000u; ++i) {
++   uint32_t ack = 0;
++   if (io.gxIo.gmuIo.readGbif32(io.gxIo.gmuIo.cookie, GbifHaltAckOffset, &ack) && (ack & 2u)) break;
++   if (i == 9999u) h2 = false;
++  }
++  if (!ctx.coreStuck && haltOk && h1 && h2) {
++   obs.busHalted = io.gxIo.gmuIo.writeGbif32(io.gxIo.gmuIo.cookie, GbifHaltOffset, 0u);
++  }
++  if (!obs.busHalted) {
++   *retainResources = true;
++   obs.clocksMustRetain = true;
++  }
++ }
++ if (!checkHealth(healthCookie)) {
++  if (ctx.stepResult == CoreCpPassed) ctx.stepResult = CoreCpFaultObserved;
++ }
++ return ctx.stepResult == CoreCpPassed;
++}
++
++inline void onCoreAfterSlumber(void *cookie, GxPowerObservation &gxObs,
++                               bool (*checkHealth)(void *), void *healthCookie,
++                               bool *retainResources) {
++ auto &ctx = *static_cast<CoreSessionCtx *>(cookie);
++ *retainResources = false;
++ if (!gxObs.gxCollapsedAfterSlumber || !ctx.obs->busHalted) {
++  // Never disable/free Bank 0 while GX could still be powered or bus unhalted!
++  *retainResources = true;
++  ctx.obs->clocksMustRetain = true;
++  if (ctx.stepResult == CoreCpPassed) ctx.stepResult = CoreCpTeardownUncertain;
++  return;
++ }
++ if (!teardownCoreBank0(ctx, checkHealth, healthCookie)) {
++  *retainResources = true;
++  ctx.obs->clocksMustRetain = true;
++  if (ctx.stepResult == CoreCpPassed) ctx.stepResult = CoreCpTeardownUncertain;
++ }
++}
++
++} // namespace detail
++
++inline CoreCpResult runGpuCoreCpTest(
++  const CoreCpIo &io, const uint8_t *gmuFw, size_t gmuFwBytes,
++  SmmuLeaseState &leaseState, CoreCpObservation &obs) {
++ obs = {};
++ if (!io.writeGpu32 || !io.writeCoreFaultS2cr || !io.allocPool || !io.allocData ||
++     !io.setNonCacheable || !io.releaseData || !io.releasePool ||
++     !io.zapMdt || !io.zapSeg || !io.sqeFw || (io.pageSize != 4096u && io.pageSize != 16384u)) {
++  return CoreCpInvalid;
++ }
++
++ detail::CoreSessionCtx ctx = {};
++ ctx.io = &io;
++ ctx.obs = &obs;
++ ctx.stepResult = CoreCpPassed;
++
++ GxReadySession ready = {detail::runCoreOnGxReady, detail::onCoreAfterSlumber, &ctx};
++ obs.gxResult = runGmuGxPowerSession(io.gxIo, gmuFw, gmuFwBytes, leaseState, &ready, obs.gx);
++ if (obs.gx.clocksMustRetain || obs.clocksMustRetain || leaseState.clocksMustRetain) {
++  obs.clocksMustRetain = true;
++ }
++ if (ctx.stepResult != CoreCpPassed) return ctx.stepResult;
++ if (obs.gxResult == GxPowerSmmuFault) return CoreCpFaultObserved;
++ if (obs.gxResult != GxPowerPassed) return CoreCpGxFailed;
++ return CoreCpPassed;
++}
++
++} // namespace sm8250gpu
+diff --git a/kits/Sm8250GpuProbe/NativeGpuCoreCp.cpp b/kits/Sm8250GpuProbe/NativeGpuCoreCp.cpp
+new file mode 100644
+index 0000000..e5f7b3c
+--- /dev/null
++++ b/kits/Sm8250GpuProbe/NativeGpuCoreCp.cpp
+@@ -0,0 +1,245 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Bounded SM8250 A650 GPU context0 SMMU (bank 0, SIDs 0/1/1024/1025), a650_sqe.fw,
++// TZ PAS13 ZAP, CP_ME_INIT, CP_SET_SECURE_MODE(0), CP_MEM_WRITE, and CP_BLIT
++// verification on XNU12377.121.6.
++#include <IOKit/IOLib.h>
++#include <IOKit/IOBufferMemoryDescriptor.h>
++#include <kern/clock.h>
++#include <mach/vm_param.h>
++#include <pexpert/pexpert.h>
++#include "GpuCoreCp.h"
++#include "NativeGpuSmmuOps.h"
++
++extern "C" vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t, vm_size_t);
++extern "C" void bootlog_stage(const char *);
++extern "C" bool native_sm8250_gpu_measure_clock(uint32_t select, uint32_t *hz);
++extern "C" const uint8_t *native_sm8250_gpu_gmu_firmware(size_t *) __attribute__((weak_import));
++extern "C" const uint8_t *native_sm8250_gpu_zap_metadata(size_t *) __attribute__((weak_import));
++extern "C" const uint8_t *native_sm8250_gpu_zap_segment(size_t *) __attribute__((weak_import));
++extern "C" const uint8_t *native_sm8250_gpu_sqe_firmware(size_t *) __attribute__((weak_import));
++extern "C" bool native_sm8250_gpu_scm_pas_calls_available(void);
++extern "C" bool native_sm8250_gpu_scm_metadata_initialize(uint64_t, int32_t *, uint64_t *);
++extern "C" bool native_sm8250_gpu_scm_pas_mem_setup(uint64_t, uint64_t, int32_t *, uint64_t *);
++extern "C" bool native_sm8250_gpu_scm_pas_auth_and_reset(int32_t *, uint64_t *);
++extern "C" bool native_sm8250_gpu_scm_pas_shutdown(int32_t *, uint64_t *);
++
++namespace {
++using namespace sm8250gpu;
++
++struct CoreAccess {
++ kernelmmio::KernelSmmuContext smmuCtx;
++ nativeops::OwnedTableAllocations coreMem;
++ uintptr_t gbif, rscc, pdc, gpu3d, cmdDb;
++ IOBufferMemoryDescriptor *zapDesc;
++ bool zapPrepared, zapSubmitted;
++ volatile uint8_t *pilVa;
++};
++
++static CoreAccess coreAccess = {};
++static SmmuLeaseState coreLeaseState = {};
++static bool coreAttempted = false;
++
++bool readRegion32(uintptr_t base, uint32_t size, uint32_t off, uint32_t *out) {
++ if (!base || !out || (off & 3u) || off > size - 4u) return false;
++ *out = kernelmmio::mmioLoad32(base + off);
++ return true;
++}
++bool writeRegion32(uintptr_t base, uint32_t size, uint32_t off, uint32_t value) {
++ if (!base || (off & 3u) || off > size - 4u) return false;
++ kernelmmio::mmioStore32(base + off, value);
++ return true;
++}
++
++bool readGmu32(void *p, uint32_t off, uint32_t *out) { return readRegion32(static_cast<CoreAccess *>(p)->smmuCtx.gmu, 0x30000u, off, out); }
++bool writeGmu32(void *p, uint32_t off, uint32_t v) { return writeRegion32(static_cast<CoreAccess *>(p)->smmuCtx.gmu, 0x30000u, off, v); }
++bool readGbif32(void *p, uint32_t off, uint32_t *out) { return readRegion32(static_cast<CoreAccess *>(p)->gbif, 0x1000u, off, out); }
++bool writeGbif32(void *p, uint32_t off, uint32_t v) { return writeRegion32(static_cast<CoreAccess *>(p)->gbif, 0x1000u, off, v); }
++bool readRscc32(void *p, uint32_t off, uint32_t *out) { return readRegion32(static_cast<CoreAccess *>(p)->rscc, 0x2000u, off, out); }
++bool writeRscc32(void *p, uint32_t off, uint32_t v) { return writeRegion32(static_cast<CoreAccess *>(p)->rscc, 0x2000u, off, v); }
++bool readPdc32(void *p, uint32_t off, uint32_t *out) { return readRegion32(static_cast<CoreAccess *>(p)->pdc, 0x10000u, off, out); }
++bool writePdc32(void *p, uint32_t off, uint32_t v) { return writeRegion32(static_cast<CoreAccess *>(p)->pdc, 0x10000u, off, v); }
++bool readGxGdscr(void *p, uint32_t *out) { return readRegion32(static_cast<CoreAccess *>(p)->smmuCtx.gpu, 0x9000u, 0x100cu, out); }
++bool readGpu32(void *p, uint32_t off, uint32_t *out) { return readRegion32(static_cast<CoreAccess *>(p)->gpu3d, 0x40000u, off, out); }
++bool writeGpu32(void *p, uint32_t off, uint32_t v) { return writeRegion32(static_cast<CoreAccess *>(p)->gpu3d, 0x40000u, off, v); }
++bool measureClock(void *, uint32_t select, uint32_t *hz) { return native_sm8250_gpu_measure_clock(select, hz); }
++bool nowUs(void *, uint64_t *outUs) {
++ uint64_t ns = 0;
++ absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++ *outUs = ns / 1000ULL;
++ return true;
++}
++void delay100us(void *) { IODelay(100); }
++void delayUs(void *, unsigned us) { IODelay(us); }
++
++bool writeCoreFaultS2cr(void *p, unsigned slot, uint32_t value) {
++ auto &a = *static_cast<CoreAccess *>(p);
++ if ((slot != 0u && slot != 3u && slot != 4u && slot != 5u) || value != SmmuS2crFault) return false;
++ kernelmmio::mmioStore32(a.smmuCtx.smmu + 0xc00u + 4u * slot, value);
++ return true;
++}
++
++bool allocCorePoolCb(void *p, size_t bytes, uint64_t *pa, void **va) {
++ return nativeops::allocPool(static_cast<CoreAccess *>(p)->coreMem, bytes, pa, va);
++}
++bool allocCoreDataCb(void *p, unsigned idx, size_t bytes, uint64_t *pa, void **va) {
++ return nativeops::allocData(static_cast<CoreAccess *>(p)->coreMem, idx, bytes, pa, va);
++}
++bool releaseCoreDataCb(void *p, unsigned idx) {
++ return nativeops::releaseData(static_cast<CoreAccess *>(p)->coreMem, idx);
++}
++bool releaseCorePoolCb(void *p) {
++ return nativeops::releasePool(static_cast<CoreAccess *>(p)->coreMem);
++}
++
++bool zapAvailable(void *) { return native_sm8250_gpu_scm_pas_calls_available(); }
++void zapRelease(void *p, ZapBuffer *) {
++ auto &a = *static_cast<CoreAccess *>(p);
++ if (a.zapSubmitted || !a.zapDesc) return;
++ if (a.zapPrepared && a.zapDesc->complete() != kIOReturnSuccess) return;
++ a.zapDesc->release();
++ a.zapDesc = nullptr;
++ a.zapPrepared = false;
++}
++bool zapAlloc(void *p, size_t bytes, size_t alignment, ZapBuffer *out) {
++ auto &a = *static_cast<CoreAccess *>(p);
++ if (a.zapDesc || bytes > 16384u) return false;
++ IOOptionBits options = static_cast<IOOptionBits>(kIODirectionInOut) |
++                        static_cast<IOOptionBits>(kIOMemoryMapperNone) |
++                        static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous) |
++                        static_cast<IOOptionBits>(kIOMapInhibitCache);
++ a.zapDesc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
++  kernel_task, options, bytes, ((UINT64_C(1) << 36) - 1u) & ~uint64_t(alignment - 1u));
++ if (!a.zapDesc || a.zapDesc->prepare() != kIOReturnSuccess) return false;
++ a.zapPrepared = true;
++ IOByteCount len = 0;
++ uint64_t phys = a.zapDesc->getPhysicalSegment(0, &len, kIOMemoryMapperNone);
++ *out = {a.zapDesc->getBytesNoCopy(), phys, static_cast<size_t>(a.zapDesc->getLength()), true, len >= bytes};
++ return true;
++}
++void zapRetain(void *p, ZapBuffer *) { static_cast<CoreAccess *>(p)->zapSubmitted = true; }
++void zapPublish(void *) { __asm__ volatile("dsb sy" ::: "memory"); }
++bool zapInitMeta(void *, uint64_t pa, int32_t *st, uint64_t *ans) { return native_sm8250_gpu_scm_metadata_initialize(pa, st, ans); }
++bool zapMemSetup(void *, uint64_t pa, uint64_t sz, int32_t *st, uint64_t *ans) { return native_sm8250_gpu_scm_pas_mem_setup(pa, sz, st, ans); }
++bool zapAuthReset(void *, int32_t *st, uint64_t *ans) { return native_sm8250_gpu_scm_pas_auth_and_reset(st, ans); }
++bool zapShutdown(void *, int32_t *st, uint64_t *ans) { return native_sm8250_gpu_scm_pas_shutdown(st, ans); }
++
++void logVal(const char *name, uint64_t v) {
++ char line[128];
++ snprintf(line, sizeof(line), "sm8250-gpu Core CP: %s=0x%llx", name, (unsigned long long)v);
++ bootlog_stage(line);
++}
++
++} // namespace
++
++extern "C" bool native_sm8250_gpu_core_cp(bool qualified) {
++ int mode = 0, delivery = 0, disabled = 0, lease = 0, gmuBoot = 0, gxPower = 0, zapAuth = 0, metaOnly = 0;
++ PE_parse_boot_argn("sm8250-gpu-core-cp", &mode, sizeof(mode));
++ if (!mode) return true;
++ PE_parse_boot_argn("sm8250-gpu-irq-delivery", &delivery, sizeof(delivery));
++ PE_parse_boot_argn("sm8250-gpu-disabled-lease", &disabled, sizeof(disabled));
++ PE_parse_boot_argn("sm8250-gpu-smmu-lease", &lease, sizeof(lease));
++ PE_parse_boot_argn("sm8250-gpu-gmu-boot", &gmuBoot, sizeof(gmuBoot));
++ PE_parse_boot_argn("sm8250-gpu-gx-power", &gxPower, sizeof(gxPower));
++ PE_parse_boot_argn("sm8250-gpu-zap-auth", &zapAuth, sizeof(zapAuth));
++ PE_parse_boot_argn("sm8250-gpu-zap-metadata", &metaOnly, sizeof(metaOnly));
++ if (mode != 1 || !qualified || delivery != 1 || disabled != 0 ||
++     lease != 0 || gmuBoot != 0 || gxPower != 0 || zapAuth != 0 || metaOnly != 0) {
++  bootlog_stage("sm8250-gpu Core CP: guard refused (requires qualified clocks, irq-delivery=1, exclusive GPU session)");
++  return false;
++ }
++ if (!native_sm8250_gpu_gmu_firmware || !native_sm8250_gpu_zap_metadata ||
++     !native_sm8250_gpu_zap_segment || !native_sm8250_gpu_sqe_firmware) {
++  bootlog_stage("sm8250-gpu Core CP: pinned firmware inputs missing");
++  return false;
++ }
++ size_t gmuBytes = 0, mdtBytes = 0, segBytes = 0, sqeBytes = 0;
++ const uint8_t *gmuFw = native_sm8250_gpu_gmu_firmware(&gmuBytes);
++ const uint8_t *mdt = native_sm8250_gpu_zap_metadata(&mdtBytes);
++ const uint8_t *seg = native_sm8250_gpu_zap_segment(&segBytes);
++ const uint8_t *sqe = native_sm8250_gpu_sqe_firmware(&sqeBytes);
++ if (!gmuFw || !gmuBytes || !mdt || !mdtBytes || !seg || !segBytes || !sqe || !sqeBytes) return false;
++
++ SmmuLeaseIo leaseIo = {};
++ if (!kernelmmio::initKernelSmmuLeaseIo(coreAccess.smmuCtx, leaseIo)) return false;
++ coreAccess.gbif  = ml_io_map(0x03d0f000, 0x1000);
++ coreAccess.rscc  = ml_io_map(0x03de0000, 0x2000);
++ coreAccess.pdc   = ml_io_map(0x0b290000, 0x10000);
++ coreAccess.gpu3d = ml_io_map(0x03d00000, 0x40000);
++ coreAccess.cmdDb = ml_io_map_wcomb(0x80860000, 0x20000);
++ coreAccess.pilVa = reinterpret_cast<volatile uint8_t *>(ml_io_map_wcomb(A650ZapPilPhysical, A650ZapPilSize));
++ if (!coreAccess.gbif || !coreAccess.rscc || !coreAccess.pdc ||
++     !coreAccess.gpu3d || !coreAccess.cmdDb || !coreAccess.pilVa) {
++  return false;
++ }
++
++ coreAttempted = true;
++ bootlog_stage("sm8250-gpu Core CP: bank0 SID0/1/1024/1025, ZAP PAS13, a650_sqe.fw, CP_ME_INIT, CP_BLIT enter");
++
++ CoreCpIo io = {
++  &coreAccess,
++  {
++   {
++    &coreAccess, leaseIo,
++    readGmu32, writeGmu32, readGbif32, writeGbif32, readRscc32, writeRscc32, readPdc32, writePdc32,
++    readGxGdscr, delay100us
++   },
++   reinterpret_cast<const uint8_t *>(coreAccess.cmdDb), 0x20000u, 1u,
++   readGpu32, measureClock, nowUs, delayUs
++  },
++  {
++   &coreAccess,
++   {&coreAccess, zapAvailable, zapAlloc, zapRelease, zapRetain, zapPublish, zapInitMeta},
++   zapPublish, zapMemSetup, zapAuthReset, zapShutdown,
++   coreAccess.pilVa, A650ZapPilPhysical, A650ZapPilSize, nullptr
++  },
++  mdt, mdtBytes, seg, segBytes, sqe, sqeBytes, static_cast<size_t>(PAGE_SIZE),
++  writeGpu32, writeCoreFaultS2cr,
++  allocCorePoolCb, allocCoreDataCb, nativeops::setNonCacheable,
++  releaseCoreDataCb, releaseCorePoolCb,
++  detail::smmuLeaseSetBank0Owned
++ };
++ CoreCpObservation obs = {};
++ auto result = runGpuCoreCpTest(io, gmuFw, gmuBytes, coreLeaseState, obs);
++
++ logVal("result", static_cast<uint64_t>(static_cast<int64_t>(result)));
++ logVal("gx-result", static_cast<uint64_t>(static_cast<int64_t>(obs.gxResult)));
++ logVal("zap-result", static_cast<uint64_t>(static_cast<int64_t>(obs.zapResult)));
++ logVal("sqe-version", obs.sqeVersion);
++ logVal("bank0-table-audited", obs.coreTableAudited);
++ logVal("bank0-attached", obs.bank0Attached);
++ logVal("bank0-attach-verified", obs.attach.streams_verified);
++ logVal("zap-passed", obs.zapPassed);
++ logVal("sqe-alive", obs.sqeAlive);
++ logVal("rbbm-after-boot", obs.rbbmStatusAfterBoot);
++ logVal("cp-hw-fault", obs.cpHwFault);
++ logVal("cp-protect-status", obs.cpProtectStatus);
++ logVal("me-init-ok", obs.meInitOk);
++ logVal("secure-mode-zero-ok", obs.secureModeZeroOk);
++ logVal("mem-write-ok", obs.memWriteOk);
++ logVal("scratch-word0", obs.scratchWord0);
++ logVal("blit-ok", obs.blitOk);
++ logVal("scratch-color-event", obs.scratchEventColor);
++ logVal("scratch-cache-event", obs.scratchEventCache);
++ logVal("pixel-top-left", obs.pixelTopLeft);
++ logVal("pixel-middle", obs.pixelMiddle);
++ logVal("pixel-bottom-right", obs.pixelBottomRight);
++ logVal("rbbm-after-blit", obs.rbbmStatusAfterBlit);
++ logVal("bus-halted", obs.busHalted);
++ logVal("bank0-disabled", obs.bank0Disabled);
++ logVal("cb0-fsr-after-disable", obs.cb0FsrAfterDisable);
++ logVal("bank0-tables-released", obs.bank0TablesReleased);
++ logVal("bank1-tables-released", obs.gx.boot.smmu.tablesReleased);
++ logVal("gx-collapsed", obs.gx.gxCollapsedAfterSlumber);
++ logVal("clocks-must-retain", obs.clocksMustRetain);
++
++ if (obs.clocksMustRetain || coreLeaseState.clocksMustRetain) {
++  panic("SM8250 GPU Core CP: retain clocks/tables; teardown unverified or fault observed");
++ }
++ bootlog_stage("sm8250-gpu Core CP: complete; GPU rendered 2D target, GX collapsed, banks 0/1 disabled");
++ return result == CoreCpPassed;
++}
++
++extern "C" bool native_sm8250_gpu_core_cp_safe(void) {
++ return !coreAttempted || !coreLeaseState.clocksMustRetain;
++}
+diff --git a/kits/Sm8250GpuProbe/NativeGpuCxTest.cpp b/kits/Sm8250GpuProbe/NativeGpuCxTest.cpp
+index 1e36036..dc348d4 100644
+--- a/kits/Sm8250GpuProbe/NativeGpuCxTest.cpp
++++ b/kits/Sm8250GpuProbe/NativeGpuCxTest.cpp
+@@ -14,6 +14,7 @@ extern "C" bool native_sm8250_gpu_smmu_lease_safe(void);
+ extern "C" bool native_sm8250_gpu_gmu_boot_safe(void);
+ extern "C" bool native_sm8250_gpu_gx_power_safe(void);
+ extern "C" bool native_sm8250_gpu_zap_auth_safe(void);
++extern "C" bool native_sm8250_gpu_core_cp_safe(void);
+ namespace {
+ struct Access {uintptr_t gcc,gpu;};
+ bool read(void *p,sm8250gpu::Region region,unsigned offset,uint32_t *out) {
+@@ -51,7 +52,7 @@ extern "C" void native_sm8250_gpu_cx_test(void) {
+     value("result",static_cast<uint32_t>(result));value("before",o.before);value("hw-before",o.hwBefore);
+     value("on",o.on);value("hw-on",o.hwOn);value("after",o.after);value("hw-after",o.hwAfter);
+     value("write-attempted",o.attempted);value("power-observed",o.powered);value("restored",o.restored);
+-    if(clocks && (!native_sm8250_gpu_smmu_lease_safe() || !native_sm8250_gpu_gmu_boot_safe() || !native_sm8250_gpu_gx_power_safe() || !native_sm8250_gpu_zap_auth_safe()))panic("SM8250 GPU SMMU lease: retain clocks/tables; teardown unverified");
++    if(clocks && (!native_sm8250_gpu_smmu_lease_safe() || !native_sm8250_gpu_gmu_boot_safe() || !native_sm8250_gpu_gx_power_safe() || !native_sm8250_gpu_zap_auth_safe() || !native_sm8250_gpu_core_cp_safe()))panic("SM8250 GPU SMMU lease: retain clocks/tables; teardown unverified");
+     if(clocks && !native_sm8250_gpu_context_restored())panic("SM8250 GPU context: rollback could not be verified after clocks/CX restoration");
+     if(clocks && !native_sm8250_gpu_tcm_restored())panic("SM8250 GPU TCM: rollback could not be verified after clocks/CX restoration");
+     if(clocks && !native_sm8250_gpu_clocks_restored())panic("SM8250 GPU clocks: rollback could not be verified after CX restore");
+diff --git a/kits/Sm8250GpuProbe/NativeGpuGmuBoot.cpp b/kits/Sm8250GpuProbe/NativeGpuGmuBoot.cpp
+index aa6a33a..bab14b7 100644
+--- a/kits/Sm8250GpuProbe/NativeGpuGmuBoot.cpp
++++ b/kits/Sm8250GpuProbe/NativeGpuGmuBoot.cpp
+@@ -72,13 +72,14 @@ void logVal(const char *name, uint64_t v) {
+ } // namespace
+ 
+ extern "C" bool native_sm8250_gpu_gmu_boot(bool qualified) {
+- int mode = 0, delivery = 0, disabled = 0, gxPower = 0;
++ int mode = 0, delivery = 0, disabled = 0, gxPower = 0, coreCp = 0;
+  PE_parse_boot_argn("sm8250-gpu-gmu-boot", &mode, sizeof(mode));
+  if (!mode) return true;
+  PE_parse_boot_argn("sm8250-gpu-irq-delivery", &delivery, sizeof(delivery));
+  PE_parse_boot_argn("sm8250-gpu-disabled-lease", &disabled, sizeof(disabled));
+  PE_parse_boot_argn("sm8250-gpu-gx-power", &gxPower, sizeof(gxPower));
+- if (mode != 1 || !qualified || delivery != 1 || disabled != 0 || gxPower != 0) {
++ PE_parse_boot_argn("sm8250-gpu-core-cp", &coreCp, sizeof(coreCp));
++ if (mode != 1 || !qualified || delivery != 1 || disabled != 0 || gxPower != 0 || coreCp != 0) {
+   bootlog_stage("sm8250-gpu GMU boot: clock/context-IRQ/disabled-lease/gx-power guard refused");
+   return false;
+  }
+diff --git a/kits/Sm8250GpuProbe/NativeGpuGmuRead.cpp b/kits/Sm8250GpuProbe/NativeGpuGmuRead.cpp
+index 514d1c1..c3b86c7 100644
+--- a/kits/Sm8250GpuProbe/NativeGpuGmuRead.cpp
++++ b/kits/Sm8250GpuProbe/NativeGpuGmuRead.cpp
+@@ -15,6 +15,7 @@ extern "C" bool native_sm8250_gpu_gmu_tables_test(bool);
+ extern "C" bool native_sm8250_gpu_smmu_lease(bool);
+ extern "C" bool native_sm8250_gpu_gmu_boot(bool);
+ extern "C" bool native_sm8250_gpu_gx_power(bool);
++extern "C" bool native_sm8250_gpu_core_cp(bool);
+ namespace {
+ struct Access {uintptr_t mapped=0;unsigned counterReads=0;uint64_t start=0,end=0;};
+ bool read(void *p,unsigned offset,uint32_t *v){
+@@ -57,5 +58,6 @@ extern "C" bool native_sm8250_gpu_gmu_observe(uint32_t cxoHz,uint32_t ahbHz,uint
+  if(!native_sm8250_gpu_gmu_tables_test(true))return false;
+  if(!native_sm8250_gpu_smmu_lease(true))return false;
+  if(!native_sm8250_gpu_gmu_boot(true))return false;
+- return native_sm8250_gpu_gx_power(true);
++ if(!native_sm8250_gpu_gx_power(true))return false;
++ return native_sm8250_gpu_core_cp(true);
+ }
+diff --git a/kits/Sm8250GpuProbe/NativeGpuGxPower.cpp b/kits/Sm8250GpuProbe/NativeGpuGxPower.cpp
+index 5b0f8dd..735b86c 100644
+--- a/kits/Sm8250GpuProbe/NativeGpuGxPower.cpp
++++ b/kits/Sm8250GpuProbe/NativeGpuGxPower.cpp
+@@ -98,14 +98,15 @@ bool onGxReadyCallback(void *, GxPowerObservation &, bool (*checkHealth)(void *)
+ } // namespace
+ 
+ extern "C" bool native_sm8250_gpu_gx_power(bool qualified) {
+- int mode = 0, delivery = 0, disabled = 0, lease = 0, gmuBoot = 0;
++ int mode = 0, delivery = 0, disabled = 0, lease = 0, gmuBoot = 0, coreCp = 0;
+  PE_parse_boot_argn("sm8250-gpu-gx-power", &mode, sizeof(mode));
+  if (!mode) return true;
+  PE_parse_boot_argn("sm8250-gpu-irq-delivery", &delivery, sizeof(delivery));
+  PE_parse_boot_argn("sm8250-gpu-disabled-lease", &disabled, sizeof(disabled));
+  PE_parse_boot_argn("sm8250-gpu-smmu-lease", &lease, sizeof(lease));
+  PE_parse_boot_argn("sm8250-gpu-gmu-boot", &gmuBoot, sizeof(gmuBoot));
+- if (mode < 1 || mode > 6 || !qualified || delivery != 1 || disabled != 0 || lease != 0 || gmuBoot != 0) {
++ PE_parse_boot_argn("sm8250-gpu-core-cp", &coreCp, sizeof(coreCp));
++ if (mode < 1 || mode > 6 || !qualified || delivery != 1 || disabled != 0 || lease != 0 || gmuBoot != 0 || coreCp != 0) {
+   bootlog_stage("sm8250-gpu GX power: guard refused (requires qualified clocks, irq-delivery=1, exclusive bank1)");
+   return false;
+  }
+@@ -140,7 +141,7 @@ extern "C" bool native_sm8250_gpu_gx_power(bool qualified) {
+   readGpu32, measureClock, nowUs, delayUs
+  };
+  GxPowerObservation obs = {};
+- GxReadySession readySession = {onGxReadyCallback, nullptr};
++ GxReadySession readySession = {onGxReadyCallback, nullptr, nullptr};
+  const GxReadySession *sessionPtr = native_sm8250_gpu_zap_auth_requested() ? &readySession : nullptr;
+  auto result = runGmuGxPowerSession(io, fw, fwBytes, gxLeaseState, sessionPtr, obs);
+ 
+diff --git a/kits/Sm8250GpuProbe/SmmuPolledLease.h b/kits/Sm8250GpuProbe/SmmuPolledLease.h
+index cff9621..048bbb7 100644
+--- a/kits/Sm8250GpuProbe/SmmuPolledLease.h
++++ b/kits/Sm8250GpuProbe/SmmuPolledLease.h
+@@ -47,11 +47,14 @@ struct SmmuLeaseState {
+  bool held, dirty, poisoned, active, tornDown, clocksMustRetain;
+ };
+ 
+-struct SmmuLeaseObservation {
++ struct SmmuLeaseObservation {
+  bool globalIrq704Ready, globalIrq705Ready, contextIrq710Masked, polledMonitorOnly;
+  bool precheckPassed, slotsFaulted, programmed, postProgramAudited, attached;
+  bool polledOk, faultObserved, foreignDrift, streamsFaulted, contextDisabled;
+  bool tablesReleased, resourcesRetained, clocksMustRetain, callbackRetained;
++ uint8_t dynamicOwnedBankMask;
++ uint16_t dynamicOwnedSlotMask;
++ bool bank0EverLeased;
+  unsigned pollCount, targetPolls;
+  uint32_t observedSgfsr, observedCb1Fsr, observedBankMask;
+  SmmuAuxSnapshot before, faultSnap;
+@@ -97,24 +100,38 @@ inline bool smmuAllQuiet(const SmmuAuxSnapshot &s) {
+  return true;
+ }
+ 
+-inline bool unleasedSmmuInvariantsOk(const SmmuAuxSnapshot &before, const SmmuAuxSnapshot &now) {
++inline bool bank0QuietAfterLease(const SmmuAuxSnapshot &snap) {
++ if ((snap.sctlr[0] & 1u) || (snap.fsr[0] & SmmuFaultMask)) return false;
++ static constexpr unsigned coreSlots[4] = {0u, 3u, 4u, 5u};
++ for (unsigned s : coreSlots) {
++  if (snap.s2cr[s] != SmmuS2crFault) return false;
++ }
++ return true;
++}
++
++inline bool unleasedSmmuInvariantsMasked(const SmmuAuxSnapshot &before, const SmmuAuxSnapshot &now,
++                                         uint8_t extraBanks, uint16_t extraSlots) {
+  unsigned slots = before.id0 & 255u;
+  unsigned banks = before.id1 & 255u;
+  if (now.id0 != before.id0 || now.id1 != before.id1 || now.id2 != before.id2 || now.scr0 != before.scr0) return false;
+  if (now.sgfsr != 0u) return false;
+  for (unsigned n = 0; n < slots; ++n) {
+-  if (n != SmmuGmuSlot0 && n != SmmuGmuSlot1) {
++  if (n != SmmuGmuSlot0 && n != SmmuGmuSlot1 && !(extraSlots & (1u << n))) {
+    if (now.smr[n] != before.smr[n] || now.s2cr[n] != before.s2cr[n]) return false;
+   }
+  }
+  for (unsigned n = 0; n < banks; ++n) {
+-  if (n != SmmuGmuBank) {
++  if (n != SmmuGmuBank && !(extraBanks & (1u << n))) {
+    if (now.cbar[n] != before.cbar[n] || now.sctlr[n] != before.sctlr[n] || now.fsr[n] != before.fsr[n]) return false;
+   }
+  }
+  return true;
+ }
+ 
++inline bool unleasedSmmuInvariantsOk(const SmmuAuxSnapshot &before, const SmmuAuxSnapshot &now) {
++ return unleasedSmmuInvariantsMasked(before, now, 0u, 0u);
++}
++
+ inline bool unleasedStateUnchanged(const SmmuAuxSnapshot &before, const SmmuAuxSnapshot &now) {
+  if (!unleasedSmmuInvariantsOk(before, now)) return false;
+  if (now.reset != 1u || now.firmware != 0u || (now.gx & 0x80000000u)) return false;
+@@ -133,6 +150,20 @@ struct SmmuHealthContext {
+  SmmuLeaseObservation *o;
+ };
+ 
++inline bool smmuLeaseSetBank0Owned(void *cookie, bool owned) {
++ auto *ctx = static_cast<SmmuHealthContext *>(cookie);
++ if (!ctx || !ctx->o) return false;
++ if (owned) {
++  ctx->o->dynamicOwnedBankMask |= 1u;
++  ctx->o->dynamicOwnedSlotMask |= 0x39u; // slots 0, 3, 4, 5
++  ctx->o->bank0EverLeased = true;
++ } else {
++  ctx->o->dynamicOwnedBankMask &= uint8_t(~1u);
++  ctx->o->dynamicOwnedSlotMask &= uint16_t(~0x39u);
++ }
++ return true;
++}
++
+ inline bool smmuLeaseHealthCheck(void *cookie) {
+  auto *ctx = static_cast<SmmuHealthContext *>(cookie);
+  if (!ctx || !ctx->io || !ctx->streamState || !ctx->o) return false;
+@@ -156,7 +187,11 @@ inline bool smmuLeaseHealthCheck(void *cookie) {
+    return false;
+   }
+  }
+- if (!unleasedSmmuInvariantsOk(ctx->o->before, snap) ||
++ const uint8_t effBankMask = ctx->o->dynamicOwnedBankMask | (ctx->o->bank0EverLeased ? uint8_t(1u) : uint8_t(0u));
++ const uint16_t effSlotMask = ctx->o->dynamicOwnedSlotMask | (ctx->o->bank0EverLeased ? uint16_t(0x39u) : uint16_t(0u));
++ const bool needBank0Quiet = ctx->o->bank0EverLeased && !(ctx->o->dynamicOwnedBankMask & 1u);
++ if ((needBank0Quiet && !bank0QuietAfterLease(snap)) ||
++     !unleasedSmmuInvariantsMasked(ctx->o->before, snap, effBankMask, effSlotMask) ||
+      ArmSmmu4KObserveStreams(&ctx->io->smmuIo, ctx->streamState, &ctx->o->tables.contextConfig, &ctx->o->monitor) != ArmSmmu4KSuccess) {
+   ctx->o->foreignDrift = true;
+   ctx->o->faultSnap = snap;
+@@ -349,12 +384,21 @@ teardown:
+   }
+   // Final read-only verification that unleased state stayed untouched and no new unleased fault was cleared.
+   SmmuAuxSnapshot after = {};
+-  if (!io.readAux(io.cookie, &after) ||
+-      !(session ? (unleasedSmmuInvariantsOk(o.before, after) && after.reset == 1u) : unleasedStateUnchanged(o.before, after)) ||
+-      (after.sctlr[SmmuGmuBank] & 1u) ||
+-      (o.slotsFaulted && (after.s2cr[SmmuGmuSlot0] != SmmuS2crFault || after.s2cr[SmmuGmuSlot1] != SmmuS2crFault))) {
++  const uint8_t finalBankMask = o.bank0EverLeased ? 1u : 0u;
++  const uint16_t finalSlotMask = o.bank0EverLeased ? 0x39u : 0u;
++  if (!io.readAux(io.cookie, &after)) {
+    state.poisoned = true;
+    safeToReleaseTables = false;
++  } else {
++   const bool bank0Quiet = !o.bank0EverLeased || bank0QuietAfterLease(after);
++   if (!bank0Quiet ||
++       !(session ? (unleasedSmmuInvariantsMasked(o.before, after, finalBankMask, finalSlotMask) && after.reset == 1u)
++                 : unleasedStateUnchanged(o.before, after)) ||
++       (after.sctlr[SmmuGmuBank] & 1u) ||
++       (o.slotsFaulted && (after.s2cr[SmmuGmuSlot0] != SmmuS2crFault || after.s2cr[SmmuGmuSlot1] != SmmuS2crFault))) {
++    state.poisoned = true;
++    safeToReleaseTables = false;
++   }
+   }
+   if (after.sgfsr || (after.fsr[SmmuGmuBank] & SmmuFaultMask)) {
+    o.faultObserved = true;
+diff --git a/kits/Sm8250GpuProbe/test_core_cp.cpp b/kits/Sm8250GpuProbe/test_core_cp.cpp
+new file mode 100644
+index 0000000..75b372e
+--- /dev/null
++++ b/kits/Sm8250GpuProbe/test_core_cp.cpp
+@@ -0,0 +1,457 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Host ASan/UBSan fixture linking ArmSmmu4K, AdrenoFirmware, AdrenoHfiStartup,
++// AdrenoHfiVotes, GmuGxPower, ZapFullAuth, and GpuCoreCp.
++#include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <vector>
++#include "GpuCoreCp.h"
++
++#if !defined(__aarch64__)
++static uint32_t g_host_seq = 0;
++extern "C" AdrenoHfiStatus AdrenoHfiInitializeStopped(
++  AdrenoHfi *h, volatile uint32_t *shared, size_t bytes, uint64_t iova,
++  void *cookie, int (*notify)(void *)) {
++ if (!h || !shared || bytes != 16384u || !iova || (iova & 4095u) ||
++     ((uintptr_t)shared & 4095u) || (iova >> 32) || !notify) return AdrenoHfiInvalid;
++ memset((void *)shared, 0, bytes);
++ shared[1] = 168u; shared[2] = 6u; shared[3] = 12u; shared[4] = 3u; shared[5] = 3u;
++ for (unsigned q = 0; q < 3u; ++q) {
++  volatile uint32_t *v = shared + 6u + 12u * q;
++  v[0] = 1u; v[1] = uint32_t(iova) + (q + 1u) * 4096u; v[2] = 0xa00u | q;
++  v[3] = 1024u; v[6] = 1u; v[7] = 1u; v[8] = 1u;
++ }
++ *h = {shared, uint32_t(iova), 0, 0, 0, cookie, notify, 0, 0, 0, 0};
++ g_host_seq = 0;
++ return AdrenoHfiSuccess;
++}
++extern "C" AdrenoHfiStatus AdrenoHfiSend(
++  AdrenoHfi *h, unsigned id, const uint32_t *payload, size_t words, uint32_t *wire_header) {
++ if (!h || !h->shared || !h->notify || !wire_header || id > 255u || words > 254u || (words && !payload)) return AdrenoHfiInvalid;
++ if (h->poisoned) return AdrenoHfiPoisoned;
++ if (h->pending_header) return AdrenoHfiBusy;
++ uint32_t seq = (++g_host_seq) & 0xfffu;
++ if (!seq) seq = (++g_host_seq) & 0xfffu;
++ uint32_t hdr = (seq << 20) | (uint32_t(words + 1u) << 8) | id;
++ *wire_header = hdr;
++ h->sequence = seq;
++ h->pending_header = hdr;
++ volatile uint32_t *v = h->shared + 6u;
++ unsigned at = v[11] & 1023u;
++ volatile uint32_t *q0 = h->shared + 1024u;
++ q0[at] = hdr;
++ for (size_t i = 0; i < words; ++i) q0[(at + 1u + i) & 1023u] = payload[i];
++ v[11] = (at + ((unsigned(words) + 4u) & ~3u)) & 1023u;
++ if (h->notify(h->cookie)) { h->poisoned = 1u; return AdrenoHfiNotifyError; }
++ return AdrenoHfiSuccess;
++}
++extern "C" AdrenoHfiStatus AdrenoHfiPoll(
++  AdrenoHfi *h, uint32_t *out, size_t cap, size_t *out_words, uint32_t *fw_err) {
++ if (!h || !h->shared || !out || cap < 16u || !out_words || !fw_err) return AdrenoHfiInvalid;
++ if (h->poisoned) return AdrenoHfiPoisoned;
++ if (!h->pending_header) return AdrenoHfiInvalid;
++ volatile uint32_t *v1 = h->shared + 18u;
++ if (v1[10] == v1[11]) return AdrenoHfiEmpty;
++ volatile uint32_t *q1 = h->shared + 2048u;
++ unsigned at = v1[10] & 1023u;
++ uint32_t hdr = q1[at];
++ unsigned n = (hdr >> 8) & 255u;
++ if (n < 3u || n > 19u) { h->poisoned = 1u; return AdrenoHfiCorrupt; }
++ uint32_t retHdr = q1[(at + 1u) & 1023u];
++ uint32_t err = q1[(at + 2u) & 1023u];
++ v1[10] = (at + ((n + 3u) & ~3u)) & 1023u;
++ if (retHdr != h->pending_header) { h->poisoned = 1u; return AdrenoHfiUnexpected; }
++ if (err) { *fw_err = err; h->poisoned = 1u; return AdrenoHfiFirmwareError; }
++ *fw_err = 0u;
++ *out_words = n - 3u;
++ h->pending_header = 0u;
++ return AdrenoHfiSuccess;
++}
++extern "C" AdrenoHfiStatus AdrenoHfiExchange(
++  AdrenoHfi *h, unsigned id, const uint32_t *in, size_t words, unsigned budget,
++  int (*wait_once)(void *), uint32_t *out, size_t cap, size_t *out_words, uint32_t *fw_err) {
++ uint32_t hdr = 0;
++ AdrenoHfiStatus st = AdrenoHfiSend(h, id, in, words, &hdr);
++ if (st != AdrenoHfiSuccess) return st;
++ for (unsigned i = 0; i < budget; ++i) {
++  st = AdrenoHfiPoll(h, out, cap, out_words, fw_err);
++  if (st != AdrenoHfiEmpty) return st;
++  if (i + 1u < budget && wait_once && wait_once(h->cookie)) { h->poisoned = 1u; return AdrenoHfiWaitError; }
++ }
++ h->poisoned = 1u;
++ return AdrenoHfiTimeout;
++}
++#endif
++
++namespace {
++using namespace sm8250gpu;
++
++struct FakeHost {
++ uint32_t id0 = 0x4c017e06u, id1 = 0x20000005u, id2 = 0x5511u, scr0 = 0x250406u;
++ uint32_t smr[16] = {}, s2cr[16] = {};
++ uint32_t cbar[8] = {}, cba2r[8] = {}, tcr[8] = {}, tcr2[8] = {}, mair0[8] = {}, mair1[8] = {};
++ uint32_t sctlr[8] = {}, fsr[8] = {}, fsynr0[8] = {}, tlbStatus[8] = {};
++ uint64_t ttbr0[8] = {}, ttbr1[8] = {}, far[8] = {};
++ uint32_t sgfsr = 0, sgfsynr0 = 0;
++ uint64_t sgfar = 0;
++
++ uint32_t gmu[0x30000u / 4u] = {};
++ uint32_t gbif[0x1000u / 4u] = {};
++ uint32_t rscc[0x2000u / 4u] = {};
++ uint32_t pdc[0x10000u / 4u] = {};
++ uint32_t gpu3d[0x40000u / 4u] = {};
++ uint32_t gxGdscr = 0x222001u;
++ std::vector<uint8_t> cmdDb;
++
++ void *gmuPool = nullptr, *corePool = nullptr;
++ void *gmuData[GmuMaxPlanRegions] = {};
++ uint64_t gmuPa[GmuMaxPlanRegions] = {0xcd9a0000ull, 0xcd9b0000ull, 0xcd9d0000ull, 0xcd9e0000ull, 0xcd9f0000ull, 0xcda00000ull};
++ void *coreData[4] = {};
++ uint64_t corePa[4] = {0xcda10000ull, 0xcda20000ull, 0xcda30000ull, 0xcda40000ull};
++ bool gmuPoolLive = false, corePoolLive = false;
++ bool coreDataLive[4] = {};
++
++ alignas(4096) uint8_t zapMetaMem[8192] = {};
++ alignas(4096) uint8_t pilMem[0x2000] = {};
++ unsigned bootPollCount = 0, hfiPollCount = 0, grantPollCount = 0;
++ uint64_t timeUs = 1000ULL;
++ int mode = 0;
++
++ FakeHost() {
++  gmu[GmuCm3SysresetOffset / 4u] = 1u;
++  gmu[GmuSptpracPwrClkStatusOffset / 4u] = 0xc0u;
++  rscc[RsccRscStatus0Drv0Offset / 4u] = RsccAsleepBit;
++  for (unsigned n = 0; n < 6u; ++n) s2cr[n] = SmmuS2crFault;
++  gpu3d[RbbmStatusOffset / 4u] = 0x1u;
++  makeCmdDb();
++ }
++ ~FakeHost() {
++  free(gmuPool); free(corePool);
++  for (void *p : gmuData) free(p);
++  for (void *p : coreData) free(p);
++ }
++
++ void makeCmdDb() {
++  cmdDb.assign(0x20000u, 0u);
++  cmdDb[4] = 0xdbu; cmdDb[5] = 0x30u; cmdDb[6] = 0x03u; cmdDb[7] = 0x0cu;
++  auto w16 = [&](size_t off, uint16_t v) { cmdDb[off] = uint8_t(v); cmdDb[off + 1] = uint8_t(v >> 8); };
++  auto w32 = [&](size_t off, uint32_t v) { w16(off, uint16_t(v)); w16(off + 2, uint16_t(v >> 16)); };
++  w16(8, 3u); w16(10, 0u); w16(12, 0x200u); w16(14, 6u);
++  uint16_t gfxL[8] = {0, 48, 64, 128, 144, 192, 224, 256};
++  uint16_t cxL[5]  = {0, 48, 64, 128, 256};
++  uint16_t mxL[4]  = {0, 48, 128, 256};
++  auto putRec = [&](unsigned idx, const char *name, uint32_t addr, const uint16_t *aux, uint16_t cnt, uint16_t dataOff) {
++   size_t r = CmdDbHeaderBytes + idx * CmdDbRecordBytes;
++   memcpy(cmdDb.data() + r, name, strlen(name));
++   w32(r + 16, addr);
++   w16(r + 20, uint16_t(cnt * 2u));
++   w16(r + 22, dataOff);
++   for (uint16_t i = 0; i < cnt; ++i) w16(CmdDbHeaderBytes + 0x200u + dataOff + i * 2u, aux[i]);
++  };
++  putRec(0, "gfx.lvl", 0x30000u, gfxL, 8u, 0u);
++  putRec(1, "cx.lvl",  0x30010u, cxL,  5u, 32u);
++  putRec(2, "mx.lvl",  0x30020u, mxL,  4u, 64u);
++  putRec(3, "MC0",     0x50000u, nullptr, 0u, 96u);
++  putRec(4, "SH0",     0x50004u, nullptr, 0u, 96u);
++  putRec(5, "ACV",     0x5007cu, nullptr, 0u, 96u);
++ }
++};
++
++void appendBlock(std::vector<uint8_t> &fw, uint32_t addr, uint32_t size, uint32_t type, uint32_t val, const std::vector<uint8_t> &payload = {}) {
++ uint32_t hdr[4] = {addr, size, type, val};
++ const uint8_t *hb = reinterpret_cast<const uint8_t *>(hdr);
++ fw.insert(fw.end(), hb, hb + 16);
++ fw.insert(fw.end(), payload.begin(), payload.end());
++}
++
++std::vector<uint8_t> makeSyntheticGmu() {
++ std::vector<uint8_t> fw;
++ appendBlock(fw, 0x00000000u, 0u, 1u, 0x4000u);
++ appendBlock(fw, 0x00004000u, 0u, 1u, 0x8000u);
++ appendBlock(fw, 0x10004000u, 0u, 1u, 0x4000u);
++ appendBlock(fw, 0x00144000u, 0u, 1u, 0x13000u);
++ appendBlock(fw, 0x00157000u, 0u, 1u, 0x9000u);
++ appendBlock(fw, 0x60000000u, 0u, 7u, 0x1000u);
++ std::vector<uint8_t> itcm(16, 0x11u);
++ appendBlock(fw, 0x00000000u, uint32_t(itcm.size()), 0xefbeaddeu, 0xefbeaddeu, itcm);
++ std::vector<uint8_t> ver(24, 0);
++ uint32_t vers[6] = {0xffffffffu, 0x20010008u, 0xffffffffu, 0x20010008u, 0u, 0x20000001u};
++ memcpy(ver.data(), vers, 24);
++ appendBlock(fw, 0x10007fdcu, uint32_t(ver.size()), 0xefbeaddeu, 0xefbeaddeu, ver);
++ return fw;
++}
++
++void buildSyntheticZap(std::vector<uint8_t> &mdt, std::vector<uint8_t> &seg) {
++ mdt.assign(52 + 3 * 32 + 256, 0u);
++ seg.assign(1676u, 0x55u);
++ mdt[0] = 0x7f; mdt[1] = 'E'; mdt[2] = 'L'; mdt[3] = 'F';
++ mdt[4] = 1; mdt[5] = 1; mdt[6] = 1;
++ auto w16 = [&](size_t off, uint16_t v) { mdt[off] = uint8_t(v); mdt[off + 1] = uint8_t(v >> 8); };
++ auto w32 = [&](size_t off, uint32_t v) { w16(off, uint16_t(v)); w16(off + 2, uint16_t(v >> 16)); };
++ w16(16, 2); w16(18, 164); w32(20, 1); w32(28, 52); w16(40, 52); w16(42, 32); w16(44, 3);
++ w32(52 + 32 + 16, 256); w32(52 + 32 + 20, 0x2000); w32(52 + 32 + 24, 2u << 24);
++ w32(52 + 64 + 0, 1); w32(52 + 64 + 12, 0x5000); w32(52 + 64 + 16, 1676); w32(52 + 64 + 20, 1676);
++ w32(52 + 64 + 24, 0x8000007u);
++}
++
++int smmuRead32(void *p, size_t off, uint32_t *out) {
++ auto &f = *static_cast<FakeHost *>(p);
++ if (off == 0x20u) *out = f.id0; else if (off == 0x24u) *out = f.id1; else if (off == 0x28u) *out = f.id2;
++ else if (off == 0x00u) *out = f.scr0; else if (off == 0x48u) *out = f.sgfsr; else if (off == 0x58u) *out = f.sgfsynr0;
++ else if (off >= 0x800u && off < 0x840u) *out = f.smr[(off - 0x800u) / 4u];
++ else if (off >= 0xc00u && off < 0xc40u) *out = f.s2cr[(off - 0xc00u) / 4u];
++ else if (off >= 0x1000u && off < 0x1020u) *out = f.cbar[(off - 0x1000u) / 4u];
++ else if (off >= 0x1800u && off < 0x1820u) *out = f.cba2r[(off - 0x1800u) / 4u];
++ else if (off >= 0x8000u && off < 0x10000u) {
++  unsigned b = unsigned((off - 0x8000u) / 0x1000u), r = unsigned(off & 0xfffu);
++  if (b >= 5u) return 1;
++  if (r == 0x00u) *out = f.sctlr[b]; else if (r == 0x30u) *out = f.tcr[b]; else if (r == 0x10u) *out = f.tcr2[b];
++  else if (r == 0x38u) *out = f.mair0[b]; else if (r == 0x3cu) *out = f.mair1[b]; else if (r == 0x58u) *out = f.fsr[b];
++  else if (r == 0x68u) *out = f.fsynr0[b]; else if (r == 0x7f4u) *out = f.tlbStatus[b]; else *out = 0;
++ } else return 1;
++ return 0;
++}
++int smmuRead64(void *p, size_t off, uint64_t *out) {
++ auto &f = *static_cast<FakeHost *>(p);
++ if (off == 0x60u) { *out = f.sgfar; return 0; }
++ if (off >= 0x8000u && off < 0x10000u) {
++  unsigned b = unsigned((off - 0x8000u) / 0x1000u), r = unsigned(off & 0xfffu);
++  if (b >= 5u) return 1;
++  if (r == 0x20u) { *out = f.ttbr0[b]; return 0; }
++  if (r == 0x28u) { *out = f.ttbr1[b]; return 0; }
++  if (r == 0x60u) { *out = f.far[b]; return 0; }
++ }
++ return 1;
++}
++int smmuWrite32(void *p, size_t off, uint32_t v) {
++ auto &f = *static_cast<FakeHost *>(p);
++ if (off >= 0x800u && off < 0x840u) f.smr[(off - 0x800u) / 4u] = v;
++ else if (off >= 0xc00u && off < 0xc40u) f.s2cr[(off - 0xc00u) / 4u] = v;
++ else if (off >= 0x1000u && off < 0x1020u) f.cbar[(off - 0x1000u) / 4u] = v;
++ else if (off >= 0x1800u && off < 0x1820u) f.cba2r[(off - 0x1800u) / 4u] = v;
++ else if (off >= 0x8000u && off < 0x10000u) {
++  unsigned b = unsigned((off - 0x8000u) / 0x1000u), r = unsigned(off & 0xfffu);
++  if (b >= 5u) return 1;
++  if (r == 0x00u) f.sctlr[b] = v & 0x67u;
++  else if (r == 0x30u) f.tcr[b] = v;
++  else if (r == 0x10u) f.tcr2[b] = v | (3u << 5);
++  else if (r == 0x38u) f.mair0[b] = v;
++  else if (r == 0x3cu) f.mair1[b] = v;
++  else if (r == 0x58u) f.fsr[b] &= ~v;
++ } else return 1;
++ return 0;
++}
++int smmuWrite64(void *p, size_t off, uint64_t v) {
++ auto &f = *static_cast<FakeHost *>(p);
++ if (off >= 0x8000u && off < 0x10000u) {
++  unsigned b = unsigned((off - 0x8000u) / 0x1000u), r = unsigned(off & 0xfffu);
++  if (b >= 5u) return 1;
++  if (r == 0x20u) { f.ttbr0[b] = v; return 0; }
++  if (r == 0x28u) { f.ttbr1[b] = v; return 0; }
++ }
++ return 1;
++}
++int smmuBarrier(void *) { return 0; }
++bool cpu4K(void *) { return true; }
++bool readIds(void *p, uint32_t *id0, uint32_t *id1, uint32_t *id2) {
++ auto &f = *static_cast<FakeHost *>(p); *id0 = f.id0; *id1 = f.id1; *id2 = f.id2; return true;
++}
++bool allocGmuPool(void *p, size_t b, uint64_t *pa, void **va) {
++ auto &f = *static_cast<FakeHost *>(p); free(f.gmuPool);
++ if (posix_memalign(&f.gmuPool, 4096, b) != 0) return false;
++ memset(f.gmuPool, 0, b); f.gmuPoolLive = true; *pa = 0xcd980000ull; *va = f.gmuPool; return true;
++}
++bool allocGmuData(void *p, unsigned idx, size_t b, uint64_t *pa, void **va) {
++ auto &f = *static_cast<FakeHost *>(p); free(f.gmuData[idx]);
++ if (posix_memalign(&f.gmuData[idx], 4096, b) != 0) return false;
++ memset(f.gmuData[idx], 0, b); *pa = f.gmuPa[idx]; *va = f.gmuData[idx]; return true;
++}
++bool releaseGmuData(void *p, unsigned idx) { auto &f = *static_cast<FakeHost *>(p); free(f.gmuData[idx]); f.gmuData[idx] = nullptr; return true; }
++bool releaseGmuPool(void *p) { auto &f = *static_cast<FakeHost *>(p); f.gmuPoolLive = false; free(f.gmuPool); f.gmuPool = nullptr; return true; }
++
++bool allocCorePool(void *p, size_t b, uint64_t *pa, void **va) {
++ auto &f = *static_cast<FakeHost *>(p); free(f.corePool);
++ if (posix_memalign(&f.corePool, 4096, b) != 0) return false;
++ memset(f.corePool, 0, b); f.corePoolLive = true; *pa = 0xcd990000ull; *va = f.corePool; return true;
++}
++bool allocCoreData(void *p, unsigned idx, size_t b, uint64_t *pa, void **va) {
++ auto &f = *static_cast<FakeHost *>(p); free(f.coreData[idx]);
++ if (posix_memalign(&f.coreData[idx], 4096, b) != 0) return false;
++ memset(f.coreData[idx], 0, b); f.coreDataLive[idx] = true; *pa = f.corePa[idx]; *va = f.coreData[idx]; return true;
++}
++bool releaseCoreData(void *p, unsigned idx) { auto &f = *static_cast<FakeHost *>(p); f.coreDataLive[idx] = false; free(f.coreData[idx]); f.coreData[idx] = nullptr; return true; }
++bool releaseCorePool(void *p) { auto &f = *static_cast<FakeHost *>(p); f.corePoolLive = false; free(f.corePool); f.corePool = nullptr; return true; }
++
++bool cleanInvalidate(void *, void *, size_t) { return true; }
++bool setNc(void *, uint64_t, size_t, bool) { return true; }
++bool readAux(void *p, SmmuAuxSnapshot *s) {
++ auto &f = *static_cast<FakeHost *>(p); *s = {};
++ s->reset = f.gmu[GmuCm3SysresetOffset / 4u]; s->firmware = f.gmu[GmuCm3FwInitResultOffset / 4u]; s->gx = f.gxGdscr;
++ s->id0 = f.id0; s->id1 = f.id1; s->id2 = f.id2; s->scr0 = f.scr0;
++ s->sgfsr = f.sgfsr; s->sgfsynr0 = f.sgfsynr0; s->sgfar = f.sgfar;
++ for (unsigned i = 0; i < 6u; ++i) { s->smr[i] = f.smr[i]; s->s2cr[i] = f.s2cr[i]; }
++ for (unsigned b = 0; b < 5u; ++b) { s->cbar[b] = f.cbar[b]; s->sctlr[b] = f.sctlr[b]; s->fsr[b] = f.fsr[b]; }
++ return true;
++}
++bool writeFaultS2cr(void *p, unsigned slot, uint32_t v) { static_cast<FakeHost *>(p)->s2cr[slot] = v; return true; }
++void delay100us(void *p) { static_cast<FakeHost *>(p)->timeUs += 100ULL; }
++void delayUs(void *p, unsigned us) { static_cast<FakeHost *>(p)->timeUs += us; }
++bool nowUs(void *p, uint64_t *out) { *out = static_cast<FakeHost *>(p)->timeUs; return true; }
++
++void fakeGmuRespondToHfi(FakeHost &f) {
++ unsigned hfiSlot = GmuMaxPlanRegions;
++ for (unsigned i = 0; i < GmuMaxPlanRegions; ++i) {
++  if (f.gmuData[i] && static_cast<uint32_t *>(f.gmuData[i])[1] == 168u) { hfiSlot = i; break; }
++ }
++ if (hfiSlot >= GmuMaxPlanRegions) return;
++ auto *shared = static_cast<uint32_t *>(f.gmuData[hfiSlot]);
++ uint32_t *v0 = shared + 6u, *v1 = shared + 18u;
++ if (v0[10] == v0[11]) return;
++ uint32_t at0 = v0[10] & 1023u;
++ uint32_t hdr = shared[1024u + at0], words = (hdr >> 8) & 255u, id = hdr & 255u;
++ v0[10] = (at0 + ((words + 3u) & ~3u)) & 1023u;
++ if (id == HfiPrepareSlumberId) { f.gmu[GmuAoGpuCxBusyStatusOffset / 4u] &= ~GmuCxBusyBit; f.gxGdscr = 0x222001u; }
++ uint32_t at1 = v1[11] & 1023u;
++ shared[2048u + at1] = (1u << 16) | (4u << 8) | 126u;
++ shared[2048u + ((at1 + 1u) & 1023u)] = hdr;
++ shared[2048u + ((at1 + 2u) & 1023u)] = 0u;
++ shared[2048u + ((at1 + 3u) & 1023u)] = 0xfafafafau;
++ v1[11] = (at1 + 4u) & 1023u;
++}
++
++bool readGmu32(void *p, uint32_t off, uint32_t *out) {
++ auto &f = *static_cast<FakeHost *>(p);
++ if (off == GmuCm3FwInitResultOffset && f.gmu[GmuCm3SysresetOffset / 4u] == 0u && ++f.bootPollCount >= 2u) f.gmu[off / 4u] = GmuStartedValue;
++ if (off == GmuHfiCtrlStatusOffset && f.gmu[GmuHfiCtrlInitOffset / 4u] == 1u && ++f.hfiPollCount >= 1u) f.gmu[off / 4u] = 1u;
++ if (off == Gmu2HostIntrInfoOffset && (f.gmu[Host2GmuIntrSetOffset / 4u] & GmuCoreRequestBit) && ++f.grantPollCount >= 1u) {
++  f.gmu[off / 4u] |= GmuCoreGrantedBit; f.gmu[GmuSptpracPwrClkStatusOffset / 4u] = 0u;
++  f.gxGdscr = 0x80222000u; f.gmu[GmuAoGpuCxBusyStatusOffset / 4u] |= GmuCxBusyBit;
++ }
++ *out = f.gmu[off / 4u]; return true;
++}
++bool writeGmu32(void *p, uint32_t off, uint32_t v) {
++ auto &f = *static_cast<FakeHost *>(p);
++ if (off == Gmu2HostIntrClrOffset) { f.gmu[Gmu2HostIntrInfoOffset / 4u] &= ~v; return true; }
++ f.gmu[off / 4u] = v;
++ if (off == Host2GmuIntrSetOffset && (v & 1u)) fakeGmuRespondToHfi(f);
++ if (off == Host2GmuIntrSetOffset && (v & GmuCoreReleaseBit)) f.gmu[Host2GmuIntrSetOffset / 4u] &= ~GmuCoreRequestBit;
++ if (off == GmuRsccControlReqOffset) {
++  if (v == 2u) { f.gmu[GmuRsccControlAckOffset / 4u] = 2u; f.rscc[RsccRscStatus0Drv0Offset / 4u] &= ~RsccAsleepBit; }
++  else if (v == 1u) f.rscc[RsccRscStatus0Drv0Offset / 4u] |= RsccAsleepBit;
++ }
++ return true;
++}
++bool readGbif32(void *p, uint32_t off, uint32_t *out) { *out = static_cast<FakeHost *>(p)->gbif[off / 4u]; return true; }
++bool writeGbif32(void *p, uint32_t off, uint32_t v) {
++ auto &f = *static_cast<FakeHost *>(p); f.gbif[off / 4u] = v;
++ if (off == GbifHaltOffset) f.gbif[GbifHaltAckOffset / 4u] = (f.mode == 3) ? 0u : v;
++ return true;
++}
++bool readRscc32(void *p, uint32_t off, uint32_t *out) { *out = static_cast<FakeHost *>(p)->rscc[off / 4u]; return true; }
++bool writeRscc32(void *p, uint32_t off, uint32_t v) { static_cast<FakeHost *>(p)->rscc[off / 4u] = v; return true; }
++bool readPdc32(void *p, uint32_t off, uint32_t *out) { *out = static_cast<FakeHost *>(p)->pdc[off / 4u]; return true; }
++bool writePdc32(void *p, uint32_t off, uint32_t v) { static_cast<FakeHost *>(p)->pdc[off / 4u] = v; return true; }
++bool readGxGdscr(void *p, uint32_t *out) { *out = static_cast<FakeHost *>(p)->gxGdscr; return true; }
++bool readGpu32(void *p, uint32_t off, uint32_t *out) { *out = static_cast<FakeHost *>(p)->gpu3d[off / 4u]; return true; }
++bool writeGpu32(void *p, uint32_t off, uint32_t v) {
++ auto &f = *static_cast<FakeHost *>(p); f.gpu3d[off / 4u] = v;
++ if (off == CpRbWptrOffset && f.coreData[0]) {
++  uint32_t prev = f.gpu3d[CpRbRptrOffset / 4u];
++  if (f.mode == 1) return true; // SQE stall!
++  f.gpu3d[CpRbRptrOffset / 4u] = v;
++  auto *ring = static_cast<const uint32_t *>(f.coreData[0]);
++  auto *scr = static_cast<uint32_t *>(f.coreData[2]);
++  auto *tgt = static_cast<uint32_t *>(f.coreData[3]);
++  // Check executed ring packets cleanly to simulate real CP_MEM_WRITE / CP_BLIT / EVENTS.
++  for (uint32_t i = prev; i != v; i = (i + 1u) % CoreRingWords) {
++   uint32_t hdr = ring[i];
++   if ((hdr >> 28) == 7u && ((hdr >> 16) & 0x7fu) == 0x3du && scr) {
++    if (f.mode != 2) scr[0] = ring[(i + 3u) % CoreRingWords];
++   }
++   if ((hdr >> 28) == 7u && ((hdr >> 16) & 0x7fu) == 0x2cu && tgt) {
++    const uint32_t rowW = CoreTargetRowBytes / 4u;
++    for (uint32_t y = 0; y < CoreTargetHeight; ++y)
++     for (uint32_t x = 0; x < CoreTargetWidth; ++x) tgt[y * rowW + x] = 0xffff8000u;
++   }
++   if ((hdr >> 28) == 7u && ((hdr >> 16) & 0x7fu) == 0x46u && scr) {
++    uint32_t val = ring[(i + 4u) % CoreRingWords];
++    uint32_t dst = ring[(i + 2u) % CoreRingWords];
++    if (dst == CoreScratchIova + 32u) scr[8] = val;
++    if (dst == CoreScratchIova + 16u) scr[4] = val;
++   }
++  }
++ }
++ return true;
++}
++bool measureClock(void *, uint32_t sel, uint32_t *hz) { *hz = (sel == GpuccDebugGxGfx3dSelect) ? 305000000u : 200000000u; return true; }
++
++bool zapAvail(void *) { return true; }
++bool zapAlloc(void *p, size_t b, size_t, ZapBuffer *out) { *out = {static_cast<FakeHost *>(p)->zapMetaMem, 0x90000000ull, b, true, true}; return true; }
++void zapRel(void *, ZapBuffer *) {}
++void zapRet(void *, ZapBuffer *) {}
++void zapPub(void *) {}
++bool zapInit(void *, uint64_t, int32_t *st, uint64_t *ans) { *st = 0; *ans = 0; return true; }
++bool zapMem(void *, uint64_t, uint64_t, int32_t *st, uint64_t *ans) { *st = 0; *ans = 0; return true; }
++bool zapAuth(void *, int32_t *st, uint64_t *ans) { *st = 0; *ans = 0; return true; }
++bool zapShut(void *, int32_t *st, uint64_t *ans) { *st = 0; *ans = 0; return true; }
++
++CoreCpIo makeIo(FakeHost &f, const std::vector<uint8_t> &mdt, const std::vector<uint8_t> &seg, const std::vector<uint8_t> &sqe) {
++ return {
++  &f,
++  {
++   {
++    &f,
++    {
++     &f,
++     {&f, 0x10000u, smmuRead32, smmuRead64, smmuWrite32, smmuWrite64, smmuBarrier},
++     {&f, cpu4K, readIds, allocGmuPool, allocGmuData, cleanInvalidate, setNc, releaseGmuData, releaseGmuPool},
++     readAux, writeFaultS2cr, delay100us
++    },
++    readGmu32, writeGmu32, readGbif32, writeGbif32, readRscc32, writeRscc32, readPdc32, writePdc32,
++    readGxGdscr, delay100us
++   },
++   f.cmdDb.data(), f.cmdDb.size(), 1u,
++   readGpu32, measureClock, nowUs, delayUs
++  },
++  {&f, {&f, zapAvail, zapAlloc, zapRel, zapRet, zapPub, zapInit}, zapPub, zapMem, zapAuth, zapShut, f.pilMem, A650ZapPilPhysical, sizeof(f.pilMem), nullptr},
++  mdt.data(), mdt.size(), seg.data(), seg.size(), sqe.data(), sqe.size(), 4096u,
++  writeGpu32, writeFaultS2cr, allocCorePool, allocCoreData, setNc, releaseCoreData, releaseCorePool,
++  detail::smmuLeaseSetBank0Owned
++ };
++}
++
++} // namespace
++
++int main() {
++ auto gmuFw = makeSyntheticGmu();
++ std::vector<uint8_t> mdt, seg, sqe(31632u, 0x77u);
++ buildSyntheticZap(mdt, seg);
++ uint32_t verWord = 0x016dd093u;
++ memcpy(sqe.data() + 4u, &verWord, 4u);
++
++ // 1. Happy path: Bank 0 SIDs 0/1/1024/1025, ZAP auth, SQE v0x93, CP_ME_INIT, SECURE_MODE(0), MEM_WRITE, CP_BLIT, clean collapse & release.
++ {
++  FakeHost f; SmmuLeaseState ls = {}; CoreCpObservation o = {};
++  assert(runGpuCoreCpTest(makeIo(f, mdt, seg, sqe), gmuFw.data(), gmuFw.size(), ls, o) == CoreCpPassed);
++  assert(o.coreTableAudited && o.bank0Attached && o.zapPassed && o.sqeAlive);
++  assert(o.sqeVersion == 0x93u && o.meInitOk && o.secureModeZeroOk && o.memWriteOk && o.blitOk);
++  assert(o.scratchWord0 == 0x600dc0deu && o.pixelTopLeft == 0xffff8000u && o.pixelBottomRight == 0xffff8000u);
++  assert(o.busHalted && o.bank0Disabled && o.bank0TablesReleased && o.gx.boot.smmu.tablesReleased);
++  assert(!o.clocksMustRetain && !f.corePoolLive && !f.gmuPoolLive);
++ }
++ // 2. Wrong CP_MEM_WRITE result aborts cleanly and tears down Bank 0/1 safely.
++ {
++  FakeHost f; f.mode = 2; SmmuLeaseState ls = {}; CoreCpObservation o = {};
++  assert(runGpuCoreCpTest(makeIo(f, mdt, seg, sqe), gmuFw.data(), gmuFw.size(), ls, o) == CoreCpMemWriteFailed);
++  assert(!o.memWriteOk && !o.blitOk && o.busHalted && o.bank0Disabled && o.bank0TablesReleased && !o.clocksMustRetain);
++ }
++ // 3. GBIF halt timeout retains Bank 0/1 tables and clocks!
++ {
++  FakeHost f; f.mode = 3; SmmuLeaseState ls = {}; CoreCpObservation o = {};
++  assert(runGpuCoreCpTest(makeIo(f, mdt, seg, sqe), gmuFw.data(), gmuFw.size(), ls, o) == CoreCpTeardownUncertain);
++  assert(!o.busHalted && o.clocksMustRetain && ls.clocksMustRetain && f.corePoolLive && f.gmuPoolLive);
++ }
++ puts("PASS: GPU bank0 SMMU (0/1/1024/1025), ZAP PAS13, SQE/CP_ME_INIT, SECURE_MODE, MEM_WRITE, CP_BLIT and teardown guards");
++ return 0;
++}

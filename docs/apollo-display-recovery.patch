@@ -1,0 +1,193 @@
+diff --git a/NativeGOPPresenter.cpp b/NativeGOPPresenter.cpp
+index 01629b3..08682f5 100644
+--- a/NativeGOPPresenter.cpp
++++ b/NativeGOPPresenter.cpp
+@@ -29,6 +29,10 @@ void native_legacy_gpu_complete(void *display,int status);
+ }
+ class NativeGOPClient;
+ class NativeGOPPresenter;
++static uint64_t gGpuWaiterGeneration;
++extern "C" uint64_t native_gop_gpu_waiter_generation(void) {
++    return __atomic_load_n(&gGpuWaiterGeneration,__ATOMIC_ACQUIRE);
++}
+ static NativeGOPPresenter *gHandoff;   // the presenter in GPU mode: the hand-off entry points below reach it without the registry
+ class NativeGOPPresenter : public IOService {
+     OSDeclareDefaultStructors(NativeGOPPresenter)
+@@ -41,6 +45,7 @@ class NativeGOPPresenter : public IOService {
+     IOService *memorySource=nullptr;
+     // GPU hand-off (fb-gpu=1): one offered frame at a time, from the display driver to the privileged client.
+     bool gpuMode=false,gpuClient=false;
++    int gpuWaiterPid=0;
+     struct {bool offered,delivered;uint64_t sequence;void *display;IOMemoryDescriptor *memory;IOMemoryMap *map;
+             uint64_t stride;uint32_t width,height,format;} swap={};
+     uint64_t swapSequence=0;
+@@ -160,6 +165,11 @@ IOReturn NativeGOPPresenter::waitSwap(task_t task,uint64_t timeoutMs,NGPSwap *ou
+     const uint64_t began=mach_absolute_time();
+     native_gop_wait_stats[0]=native_gop_wait_stats[0]+1;native_gop_wait_stats[2]=timeoutMs;
+     IOLockLock(gate);
++    const int waiterPid=proc_selfpid();
++    if(online && waiterPid>0 && (!gpuClient || waiterPid!=gpuWaiterPid)) {
++        gpuWaiterPid=waiterPid;
++        __atomic_add_fetch(&gGpuWaiterGeneration,1,__ATOMIC_RELEASE);
++    }
+     gpuClient=true;
+     while(online && (!swap.offered || swap.delivered)) {
+         const wait_result_t woke=IOLockSleepDeadline(gate,&swap,deadline,THREAD_ABORTSAFE);
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index a654ed8..f8ee9db 100644
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -49,6 +49,7 @@ extern "C" void native_legacy_retirement_observed(IOService *);
+ // GPU hand-off (boot-arg fb-gpu=1): the frame is offered to the privileged GPU client instead of being copied; the swap retires when the
+ // client reports the GPU copy done (native_legacy_gpu_complete). A refused offer or a failed copy uses the CPU copy below and is counted.
+ // format: NGP_BGRX8888, or for a half-float surface NGP_RGBA16F_LINEAR / NGP_RGBA16F_ENCODED (the client converts it on the GPU).
++extern "C" uint64_t native_gop_gpu_waiter_generation(void);
+ extern "C" bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);
+ // The compositor's swapped surfaces, for a display that fetches them itself: [0] distinct surfaces seen, [1] swaps checked; for the first four, at
+ // [2 + 3 * k]: allocation bytes, physical segments, largest segment (KiB). The pages are wired for the count and released.
+@@ -264,6 +265,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     uint64_t gpuTraceRequest=0;
+     uint64_t gpuLength=0;
+     bool gpuBypass=false;
++    uint32_t gpuConsecutiveFailures=0;
++    uint64_t gpuWaiterGeneration=0;
+     // The swap of the frame the GPU client is copying already retired (boot-arg early-retire, default 1). Retiring the offered
+     // swap releases the frame shown before it, whose copy has finished (transferred held this one back); the offered frame itself stays
+     // in use until the next swap retires, so the compositor never writes a frame the GPU is still reading.
+@@ -594,8 +597,18 @@ public:
+         kicking=true;
+         do {
+             rekick=false;
++            // A replacement compositor can try presentation again. Keep an owned
++            // transfer on its original completion path until it has retired.
++            const uint64_t generation=native_gop_gpu_waiter_generation();
++            if(!transferred && generation && gpuWaiterGeneration!=generation) {
++                if(gpuWaiterGeneration && gpuConsecutiveFailures>=3) {
++                    gpuConsecutiveFailures=0;
++                    gpuBypass=false;
++                }
++                gpuWaiterGeneration=generation;
++            }
+             kickOnce();
+-            gpuBypass=false;
++            if(gpuConsecutiveFailures<3)gpuBypass=false;
+         } while(rekick && !transferred);
+         kicking=false;
+     }
+@@ -778,14 +791,16 @@ public:
+             // The swap retired when the client took it; its copy ending only releases the next frame. A failed copy loses this frame
+             // (the next one takes the CPU copy).
+             gpuRetired=false;
+-            if(status==0)native_legacy_transfer_observed(kIOReturnSuccess,request,gpuLength);
+-            else {native_legacy_early_failures=native_legacy_early_failures+1;native_legacy_gpu_fallback_observed(status);gpuBypass=true;}
++            if(status==0) {gpuConsecutiveFailures=0;gpuBypass=false;native_legacy_transfer_observed(kIOReturnSuccess,request,gpuLength);}
++            else {if(gpuConsecutiveFailures<3)++gpuConsecutiveFailures;native_legacy_early_failures=native_legacy_early_failures+1;native_legacy_gpu_fallback_observed(status);gpuBypass=true;}
+             transferred=false;kickSwapQueue();return;
+         }
+         if(status==0) {
++            gpuConsecutiveFailures=0;gpuBypass=false;
+             native_legacy_transfer_observed(kIOReturnSuccess,request,gpuLength);
+             finishTransfer(request,true);return;
+         }
++        if(gpuConsecutiveFailures<3)++gpuConsecutiveFailures;
+         native_legacy_gpu_fallback_observed(status);
+         transferred=false;gpuBypass=true;kickSwapQueue();
+     }
+diff --git a/README.md b/README.md
+index c95f988..8fc7954 100644
+--- a/README.md
++++ b/README.md
+@@ -19,3 +19,9 @@ Build and interface details: [documentation](https://unixnu.com/drivers/gop-fram
+ Display traces obtain physical addresses from prepared direct-display slots. Validation records use address zero until a slot is mapped; the flip record supplies the mapped address. Observers do not prepare memory or query unwired descriptors.
+ 
+ The macOS display attributes, the timing and color elements and the hot plug state follow the display driver of [macOS-DroidVM](https://github.com/Droid-VM/macOS-DroidVM), the DroidVM port booted with UniXNU.
++
++## Apollo fallback development
++
++After three consecutive presenter completion failures, display swaps stay on the CPU copy path until a successful outstanding GPU completion clears the failure state. Failure counting saturates at three. The early-retired failed frame is not read after retirement; fallback copies a later validated frame. `Test/check-gpu-fallback.py` checks the actual kick/completion methods, including reentrant queueing and early retirement. This is recovery of presentation only, not a GPU reset.
++
++Apollo can try GPU presentation again when a different process starts waiting for frames. The display observes the presenter generation only between transfers, so any outstanding completion keeps its original ownership.
+diff --git a/Test/check-gpu-fallback.py b/Test/check-gpu-fallback.py
+new file mode 100644
+index 0000000..3c45e3d
+--- /dev/null
++++ b/Test/check-gpu-fallback.py
+@@ -0,0 +1,78 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: BSD-2-Clause-Patent
++"""Compile the actual display kick/completion policy against queued fake swaps."""
++from pathlib import Path
++import subprocess,tempfile
++s=(Path(__file__).resolve().parents[1]/'NativeLegacyDisplay.cpp').read_text()
++def method(start):
++    a=s.index(start); b=s.index('{',a); depth=1; e=b+1
++    while depth:
++        depth+=(s[e]=='{')-(s[e]=='}');e+=1
++    return s[a:e].replace(' override','')
++methods='\n'.join(method(k) for k in ('    void kickSwapQueue()', '    void finishGpuSwap(int status)'))
++harness=r"""
++#include <cassert>
++#include <cstdint>
++#include <deque>
++struct OriginalLegacySwapRequest{unsigned id;};
++static uint64_t native_legacy_early_failures;
++static unsigned fallbacks;
++static uint64_t waiterGeneration=1;
++static uint64_t native_gop_gpu_waiter_generation(){return waiterGeneration;}
++static const int kIOReturnSuccess=0;
++static void native_legacy_transfer_observed(int,const OriginalLegacySwapRequest*,uint64_t){}
++static void native_legacy_gpu_fallback_observed(int){++fallbacks;}
++struct Display {
++ bool kicking=false,rekick=false,transferred=false,gpuBypass=false,gpuRetired=false,early=true;
++ uint32_t gpuConsecutiveFailures=0;
++ uint64_t gpuWaiterGeneration=0;
++ const OriginalLegacySwapRequest *gpuRequest=nullptr;
++ uint64_t gpuLength=4096;
++ unsigned cpu=0,offers=0,arms=0;
++ std::deque<const OriginalLegacySwapRequest*> queue;
++ void armVsync(){++arms;}
++ void finishTransfer(const OriginalLegacySwapRequest *r,bool=false){
++  assert(!queue.empty()&&queue.front()==r);queue.pop_front();transferred=false;kickSwapQueue();
++ }
++ void kickOnce(){
++  if(transferred||queue.empty())return;
++  auto r=queue.front();
++  if(gpuBypass){++cpu;queue.pop_front();kickSwapQueue();return;}
++  ++offers;gpuRequest=r;transferred=true;gpuRetired=early;
++  if(early)queue.pop_front();
++ }
++#include "methods.inc"
++};
++int main(){
++ OriginalLegacySwapRequest a{1},b{2},c{3},d{4},e{5};
++ Display x;
++ // Early-retired failures must never CPU-copy the retired request.
++ for(auto r:{&a,&b,&c}){x.queue.push_back(r);x.kickSwapQueue();assert(x.gpuRequest==r);x.finishGpuSwap(-1);}
++ assert(x.offers==3&&x.cpu==0&&x.gpuBypass&&x.gpuConsecutiveFailures==3);
++ x.queue.push_back(&d);x.queue.push_back(&e);x.kickSwapQueue();
++ assert(x.cpu==2&&x.offers==3&&x.queue.empty()&&x.gpuBypass&&!x.kicking);
++ // A replacement waiter re-enables offers on subsequent frames.
++ ++waiterGeneration;x.queue.push_back(&a);x.kickSwapQueue();
++ assert(x.offers==4&&x.gpuRequest==&a&&!x.gpuBypass);
++ x.finishGpuSwap(0);
++ assert(x.gpuConsecutiveFailures==0);
++ // A successful completion before the threshold resets consecutive failures.
++ Display y;
++ for(auto r:{&a,&b}){y.queue.push_back(r);y.kickSwapQueue();y.finishGpuSwap(-1);}
++ y.queue.push_back(&c);y.kickSwapQueue();y.finishGpuSwap(0);
++ assert(y.gpuConsecutiveFailures==0&&!y.gpuBypass);
++ // Without early retirement the failed head is still owned and may be copied.
++ Display z;z.early=false;z.queue.push_back(&a);z.kickSwapQueue();z.finishGpuSwap(-1);
++ assert(z.cpu==1&&z.queue.empty()&&z.gpuRequest==nullptr&&!z.transferred);
++ // Reentrant completion while the kick guard is held must retain sticky fallback.
++ Display w;w.gpuConsecutiveFailures=2;w.gpuRequest=&a;w.gpuRetired=true;
++ w.kicking=true;w.transferred=true;w.queue.push_back(&b);w.finishGpuSwap(-1);
++ assert(w.rekick&&w.gpuBypass);w.kicking=false;w.kickSwapQueue();assert(w.cpu==1&&w.offers==0);
++ assert(fallbacks==7);
++}
++"""
++with tempfile.TemporaryDirectory(prefix='apollo-gpu-fallback-') as tmp:
++    root=Path(tmp);(root/'methods.inc').write_text(methods);(root/'check.cpp').write_text(harness)
++    subprocess.run(['clang++','-std=c++17','-g','-fsanitize=address,undefined','-fno-omit-frame-pointer',str(root/'check.cpp'),'-o',str(root/'check')],check=True)
++    subprocess.run([str(root/'check')],check=True)
++print('PASS: real kick/completion methods, sticky bypass, early-retirement safety and reentrant fallback')
