@@ -17,3 +17,7 @@ The upstream device baseline is the `ios27` branch of [Pistachio-Project/UniXNU-
 ## Credits
 
 Thanks to [enesuzun2002](https://github.com/enesuzun2002), creator of UniXNU-apollo, and [mateusseiboth](https://github.com/mateusseiboth), creator of darwin-lisa. This work builds on their projects and on the UniXNU and Pistachio-Project contributors. Codex and Gemini in Antigravity assisted with implementation, testing, and documentation.
+
+## Collaborator source backup
+
+[Download the working source and read the setup notes](docs/apollo-source-backup.md).
