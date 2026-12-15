@@ -1,9 +1,10 @@
 # Darwin on Xiaomi Mi 10T (Apollo)
 
-**iOS 27.0.1 (24A446) reaches a readable Setup Assistant on the Xiaomi Mi 10T.** On the 6 GiB Apollo handset, the clock advanced and the animated Hello text changed languages during a temporary RAM boot. Later runs still showed a spinner or a frozen frame. Touch has passed host simulation and still needs hardware bring-up. We are continuing the port on UniXNU.
+**iOS 27.0.1 (24A446) reaches a readable Setup Assistant on the Xiaomi Mi 10T.** On the 6 GiB Apollo handset, the clock advanced and the animated Hello text changed languages during a temporary RAM boot. Later runs still showed a spinner or a frozen frame. Live USB logging works, and physical taps open and close Hello’s information panel. Swipe navigation and graphics stability are still under test. We are continuing the port on UniXNU.
 
-The port uses the iPhone13,1 (iPhone 12 mini) userspace profile on the Snapdragon 865 / SM8250 hardware. Metal through Turnip has exercised the A650 GPU and presented frames on the handset. The current work is isolating intermittent GPU loss, making display recovery reliable, measuring time to the first usable screen, and connecting the touchscreen.
+The port uses the iPhone13,1 (iPhone 12 mini) userspace profile on the Snapdragon 865 / SM8250 hardware. Metal through Turnip has exercised the A650 GPU and presented frames on the handset. The current work is isolating intermittent GPU loss, making display recovery reliable, measuring time to the first usable screen, and verifying gesture navigation.
 
+- [December 15 source updates and test results](source-updates/2026-12-15/README.md)
 - [Bring-up results, source patches, tests and open issues](docs/apollo-progress-2026-12-13.md)
 - [iOS 27 profile and upstream pins](os-profiles/ios-27/README.md)
 - [Hardware bring-up checklist](docs/bring-up.md)
