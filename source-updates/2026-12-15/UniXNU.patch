@@ -1,0 +1,71 @@
+diff --git a/patches/mesa/turnip-darwin-bo-finish-before-retire.patch b/patches/mesa/turnip-darwin-bo-finish-before-retire.patch
+new file mode 100644
+index 0000000..5d8927c
+--- /dev/null
++++ b/patches/mesa/turnip-darwin-bo-finish-before-retire.patch
+@@ -0,0 +1,51 @@
++diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
++index d684250..e901e62 100644
++--- a/src/freedreno/vulkan/tu_knl_darwin.cc
+++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
++@@ -1148,6 +1148,22 @@ darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo)
++       TU_RMV(bo_unmap, dev, bo);
++    TU_RMV(bo_destroy, dev, bo);
++ 
+++   struct darwin_retired_bo retired = {
+++      bo->darwin_handle,
+++      bo->iova,
+++      bo->darwin_alloc_size ? bo->darwin_alloc_size : bo->size,
+++      bo->map,
+++      bo->darwin_token,
+++      0,
+++      bo->darwin_alloc_size != 0,
+++      bo->darwin_read_only,
+++   };
+++
+++   /* Zero the sparse-array slot before releasing the handle to retire/cache or BoFree.
+++    * Another thread allocating the same handle via retire->cache or the kernel looks up
+++    * the same slot by gem_handle and initializes *bo before retire->lock would drop. */
+++   memset(bo, 0, sizeof(*bo));
+++
++    struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
++    pthread_mutex_lock(&retire->lock);
++    darwin_reap_locked(dev, retire);
++@@ -1166,11 +1182,10 @@ darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo)
++    }
++    if (retire->count < retire->capacity) {
++       pthread_mutex_lock(&dw.lock);
++-      uint32_t fence = dw.last_fence;
+++      retired.fence = dw.last_fence;
++       pthread_mutex_unlock(&dw.lock);
++       unsigned slot = (retire->head + retire->count) % retire->capacity;
++-      retire->entries[slot] = {bo->darwin_handle, bo->iova, bo->darwin_alloc_size ? bo->darwin_alloc_size : bo->size, bo->map,
++-                               bo->darwin_token, fence, bo->darwin_alloc_size != 0, bo->darwin_read_only};
+++      retire->entries[slot] = retired;
++       ++retire->count;
++       ++retire->enqueued;
++       darwin_reap_locked(dev, retire);
++@@ -1181,9 +1196,6 @@ darwin_bo_finish(struct tu_device *dev, struct tu_bo *bo)
++    }
++    pthread_mutex_unlock(&retire->lock);
++ 
++-   /* The BO structs live in a sparse array: zero the entry to mark it free. */
++-   memset(bo, 0, sizeof(*bo));
++-
++    u_rwlock_rdunlock(&dev->dma_bo_lock);
++ }
++ 
+diff --git a/scripts/data/adreno-compiler-inputs.json b/scripts/data/adreno-compiler-inputs.json
+index fd7f65d..5683f60 100644
+--- a/scripts/data/adreno-compiler-inputs.json
++++ b/scripts/data/adreno-compiler-inputs.json
+@@ -67,7 +67,8 @@
+     "patches/mesa/turnip-darwin-keep-device-after-restart.patch",
+   "patches/mesa/ir3-fragment-consts-leave-pipeline-space.patch",
+   "patches/mesa/turnip-shaders-shared-across-pipeline-caches.patch",
+-  "patches/mesa/turnip-darwin-sweep-retired-on-cache-miss.patch"
++  "patches/mesa/turnip-darwin-sweep-retired-on-cache-miss.patch",
++  "patches/mesa/turnip-darwin-bo-finish-before-retire.patch"
+   ],
+   "integer_fma_reference": {
+     "repository": "https://github.com/ucb-bar/berkeley-softfloat-3",

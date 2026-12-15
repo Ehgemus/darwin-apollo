@@ -1,0 +1,101 @@
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+index f8ee9db..0fc7129 100644
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -265,6 +265,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     uint64_t gpuTraceRequest=0;
+     uint64_t gpuLength=0;
+     bool gpuBypass=false;
++    const OriginalLegacySwapRequest *gpuFallbackRequest=nullptr;
+     uint32_t gpuConsecutiveFailures=0;
+     uint64_t gpuWaiterGeneration=0;
+     // The swap of the frame the GPU client is copying already retired (boot-arg early-retire, default 1). Retiring the offered
+@@ -597,10 +598,16 @@ public:
+         kicking=true;
+         do {
+             rekick=false;
++            // Let an owned failed head complete on the CPU before a new waiter
++            // can change the presentation path. A cancelled head is no longer pending.
++            if(gpuFallbackRequest && pendingSwapRequest()!=gpuFallbackRequest) {
++                gpuFallbackRequest=nullptr;
++                if(gpuConsecutiveFailures<3)gpuBypass=false;
++            }
+             // A replacement compositor can try presentation again. Keep an owned
+             // transfer on its original completion path until it has retired.
+             const uint64_t generation=native_gop_gpu_waiter_generation();
+-            if(!transferred && generation && gpuWaiterGeneration!=generation) {
++            if(!transferred && !gpuFallbackRequest && generation && gpuWaiterGeneration!=generation) {
+                 if(gpuWaiterGeneration && gpuConsecutiveFailures>=3) {
+                     gpuConsecutiveFailures=0;
+                     gpuBypass=false;
+@@ -608,7 +615,7 @@ public:
+                 gpuWaiterGeneration=generation;
+             }
+             kickOnce();
+-            if(gpuConsecutiveFailures<3)gpuBypass=false;
++            if(gpuConsecutiveFailures<3 && !gpuFallbackRequest)gpuBypass=false;
+         } while(rekick && !transferred);
+         kicking=false;
+     }
+@@ -802,6 +809,7 @@ public:
+         }
+         if(gpuConsecutiveFailures<3)++gpuConsecutiveFailures;
+         native_legacy_gpu_fallback_observed(status);
++        gpuFallbackRequest=request;
+         transferred=false;gpuBypass=true;kickSwapQueue();
+     }
+     // Hands the pending head to the unchanged family's completion. Leaves transferred alone: the callers decide when the next frame may go.
+@@ -837,7 +845,7 @@ public:
+         if(fenceTimer)fenceTimer->cancelTimeout();
+         fenceFor=nullptr;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;traceGpuComplete=false;
+         for(auto &entry: validated)entry=nullptr;
+-        gpuRequest=nullptr;gpuRetired=false;transferred=false;
++        gpuRequest=nullptr;gpuFallbackRequest=nullptr;gpuRetired=false;transferred=false;
+ #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+         // macOS names this slot are_timings_enabled: disp_has_no_clients_gated reprograms the display with a dummy swap when it is
+         // true. The virtual-machine display answers false, as a display with no timing generator does.
+diff --git a/README.md b/README.md
+index 8fc7954..d3eb808 100644
+--- a/README.md
++++ b/README.md
+@@ -24,4 +24,4 @@ The macOS display attributes, the timing and color elements and the hot plug sta
+ 
+ After three consecutive presenter completion failures, display swaps stay on the CPU copy path until a successful outstanding GPU completion clears the failure state. Failure counting saturates at three. The early-retired failed frame is not read after retirement; fallback copies a later validated frame. `Test/check-gpu-fallback.py` checks the actual kick/completion methods, including reentrant queueing and early retirement. This is recovery of presentation only, not a GPU reset.
+ 
+-Apollo can try GPU presentation again when a different process starts waiting for frames. The display observes the presenter generation only between transfers, so any outstanding completion keeps its original ownership.
++Apollo can try GPU presentation again when a different process starts waiting for frames. If the driver still owns a failed swap, it completes that swap on the CPU before offering the next frame to the replacement presenter.
+diff --git a/Test/check-gpu-fallback.py b/Test/check-gpu-fallback.py
+index 3c45e3d..ce35995 100644
+--- a/Test/check-gpu-fallback.py
++++ b/Test/check-gpu-fallback.py
+@@ -27,9 +27,11 @@ struct Display {
+  uint32_t gpuConsecutiveFailures=0;
+  uint64_t gpuWaiterGeneration=0;
+  const OriginalLegacySwapRequest *gpuRequest=nullptr;
++ const OriginalLegacySwapRequest *gpuFallbackRequest=nullptr;
+  uint64_t gpuLength=4096;
+  unsigned cpu=0,offers=0,arms=0;
+  std::deque<const OriginalLegacySwapRequest*> queue;
++ const OriginalLegacySwapRequest *pendingSwapRequest(){return queue.empty()?nullptr:queue.front();}
+  void armVsync(){++arms;}
+  void finishTransfer(const OriginalLegacySwapRequest *r,bool=false){
+   assert(!queue.empty()&&queue.front()==r);queue.pop_front();transferred=false;kickSwapQueue();
+@@ -68,7 +70,17 @@ int main(){
+  Display w;w.gpuConsecutiveFailures=2;w.gpuRequest=&a;w.gpuRetired=true;
+  w.kicking=true;w.transferred=true;w.queue.push_back(&b);w.finishGpuSwap(-1);
+  assert(w.rekick&&w.gpuBypass);w.kicking=false;w.kickSwapQueue();assert(w.cpu==1&&w.offers==0);
+- assert(fallbacks==7);
++ // A waiter arriving during a failed owned transfer must wait for the CPU copy.
++ Display replacement;replacement.early=false;
++ for(auto r:{&a,&b}) {
++  replacement.queue.push_back(r);replacement.kickSwapQueue();replacement.finishGpuSwap(-1);
++ }
++ replacement.queue.push_back(&c);replacement.queue.push_back(&d);replacement.kickSwapQueue();
++ ++waiterGeneration;replacement.finishGpuSwap(-1);
++ assert(replacement.cpu==3&&replacement.offers==4&&replacement.gpuRequest==&d&&!replacement.gpuBypass);
++ replacement.finishGpuSwap(0);
++ assert(replacement.queue.empty()&&replacement.gpuFallbackRequest==nullptr);
++ assert(fallbacks==10);
+ }
+ """
+ with tempfile.TemporaryDirectory(prefix='apollo-gpu-fallback-') as tmp:

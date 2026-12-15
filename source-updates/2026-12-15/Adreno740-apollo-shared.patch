@@ -1,0 +1,375 @@
+diff --git a/NativeAdrenoPublish.cpp b/NativeAdrenoPublish.cpp
+index cf790cb..24a7b96 100644
+--- a/NativeAdrenoPublish.cpp
++++ b/NativeAdrenoPublish.cpp
+@@ -53,6 +53,16 @@ struct NativeAdrenoMetalDiag {
+     char report2[64];        /* the plugin's Turnip-phase line (text starting "T " or "W "), latest */
+     uint32_t grants;         /* opens granted to the render server by this driver in place of the sandbox verdict (the view in GpuPowerProbe.cpp ends before this) */
+ } native_adreno_metal_diag;
++struct NativeAdrenoKmdFailDiag {
++    uint32_t count, seq;
++    uint32_t first_method, first_status;
++    int32_t first_pid;
++    uint64_t first_arg;
++    uint32_t last_method, last_status;
++    int32_t last_pid;
++    uint64_t last_arg;
++};
++extern "C" { NativeAdrenoKmdFailDiag native_adreno_kmd_fail; }
+ /* BO CPU views (clientMemoryForType for a BO token): [0] calls, [1] new descriptors, [2] served from the view cache, [3] refused (not a BO / out of
+  * resources), [4] last refusal's IOReturn, [5] threads inside now. int-115 showed a backboardd thread in IOConnectMapMemory64 ~650 times a second. */
+ extern "C" {volatile uint32_t native_adreno_view_diag[6],native_adreno_view_kept;}   /* kept: BoCpuUnmap calls that left the view for another lease */
+@@ -151,11 +161,16 @@ volatile uint32_t native_adreno_mount_fail[4];
+ struct NativeAdrenoAskerRecord {char name[20]; uint32_t reads;};
+ struct NativeAdrenoAskerRecord native_adreno_metal_askers[12];
+ }
+-/* Every user connection's GPU addresses: its own address space from GpuClientVaStart (msm ADRENO_VM_START) to the aperture's end, above
+- * the kernel buffers' fixed addresses and the GMEM window that each address space also maps, as msm's per-process VM
+- * (adreno_private_vm_size: BIT(ias) - ADRENO_VM_START). A kernel connection (the board's self-test) maps where it likes. */
+-static uint64_t clientWindowBytes(uint32_t input_bits)
+-{return input_bits>32 && input_bits<=48?(UINT64_C(1)<<input_bits)-GpuClientVaStart:0;}
++/* A board may supply a client window above its fixed kernel buffers and GMEM.
++ * Otherwise use msm's private VM aperture. Kernel connections remain unscoped. */
++static uint64_t clientWindowBytes(uint32_t input_bits,uint64_t start,const NativeAdrenoAbiDeviceInfo *info)
++{
++    if(input_bits<=32 || input_bits>48)return 0;
++    const uint64_t limit=UINT64_C(1)<<input_bits;
++    if(start>=limit)return 0;
++    if(info && info->va_size)return info->va_size<=limit-start?info->va_size:0;
++    return limit-start;
++}
+ /* The board's qcom_scm_set_gpu_smmu_aperture result ([0] availability, [1] the call's x0: 0 is success); [2] the CP switch check's
+  * status, [3] the table mode in use. */
+ extern "C" {volatile uint32_t native_adreno_cp_aperture[4];
+@@ -415,6 +430,48 @@ public:
+ };
+ OSDefineMetaClassAndStructors(AGXDeviceUserClient,IOUserClient)
+ 
++static uint64_t kmdFailArg(uint32_t method,const void *input,size_t input_size)
++{
++    if(!input)return 0;
++    if(method==NativeAdrenoMethodBoAlloc && input_size==sizeof(NativeAdrenoAbiBoAlloc))
++        return static_cast<const NativeAdrenoAbiBoAlloc *>(input)->bytes;
++    if(method==NativeAdrenoMethodBoImport && input_size==sizeof(NativeAdrenoAbiBoImport))
++        return static_cast<const NativeAdrenoAbiBoImport *>(input)->bytes;
++    if(method==NativeAdrenoMethodBoMap && input_size==sizeof(NativeAdrenoAbiBoMap))
++        return static_cast<const NativeAdrenoAbiBoMap *>(input)->iova;
++    if(method==NativeAdrenoMethodBoFree && input_size==sizeof(NativeAdrenoAbiBoFree))
++        return static_cast<const NativeAdrenoAbiBoFree *>(input)->handle;
++    if(method==NativeAdrenoMethodBoCpuMap && input_size==sizeof(NativeAdrenoAbiBoCpuMap))
++        return static_cast<const NativeAdrenoAbiBoCpuMap *>(input)->handle;
++    if(method==NativeAdrenoMethodBoCpuUnmap && input_size==sizeof(NativeAdrenoAbiBoCpuUnmap))
++        return static_cast<const NativeAdrenoAbiBoCpuUnmap *>(input)->handle;
++    if(method==NativeAdrenoMethodSubmit && input_size==sizeof(NativeAdrenoAbiSubmit))
++        return static_cast<const NativeAdrenoAbiSubmit *>(input)->buffer_count;
++    if(method==NativeAdrenoMethodWaitFence && input_size==sizeof(NativeAdrenoAbiWaitFence))
++        return static_cast<const NativeAdrenoAbiWaitFence *>(input)->fence;
++    return input_size;
++}
++static void noteKmdStatus(uint32_t method,IOReturn status,const void *input,size_t input_size)
++{
++    if(status==kIOReturnSuccess || status==kIOReturnTimeout)return;
++    if((method==NativeAdrenoMethodBoFree || method==NativeAdrenoMethodSubmit) && status==kIOReturnBusy)return;
++    if((method==NativeAdrenoMethodGetTimestamp || method==NativeAdrenoMethodGetStatus) && status==kIOReturnUnsupported)return;
++    const uint32_t prev=__atomic_fetch_add(&native_adreno_kmd_fail.count,1u,__ATOMIC_RELAXED);
++    const int32_t pid=proc_selfpid();
++    const uint64_t arg=kmdFailArg(method,input,input_size);
++    if(prev==0) {
++        native_adreno_kmd_fail.first_method=method;
++        native_adreno_kmd_fail.first_status=uint32_t(status);
++        native_adreno_kmd_fail.first_pid=pid;
++        native_adreno_kmd_fail.first_arg=arg;
++    }
++    native_adreno_kmd_fail.last_method=method;
++    native_adreno_kmd_fail.last_status=uint32_t(status);
++    native_adreno_kmd_fail.last_pid=pid;
++    native_adreno_kmd_fail.last_arg=arg;
++    __atomic_store_n(&native_adreno_kmd_fail.seq,prev+1u,__ATOMIC_RELEASE);
++}
++
+ void nativeAdrenoMailboxPoller(void *,wait_result_t)
+ {
+     thread_set_thread_name(current_thread(),"gpu-mailbox");
+@@ -441,6 +498,7 @@ void nativeAdrenoMailboxPoller(void *,wait_result_t)
+             if(owner)owner->retain();
+             IOLockUnlock(g.lock);
+             status=owner?runCore(owner,method,input,in_size,output,out_size,nullptr):kIOReturnNotReady;
++            noteKmdStatus(method,status,input,in_size);
+             if(owner)owner->release();
+             if(!status)memcpy(const_cast<uint32_t *>(gMailboxWords)+0x200,output,out_size);
+         }
+@@ -487,8 +545,9 @@ bool AGXDeviceUserClient::mount(bool kernel)
+         IOReturn scoped=kIOReturnSuccess;
+         if(!kernel) {
+             base=(uint64_t)g.next_client*NativeAdrenoQueueRange;
+-            const uint64_t window=clientWindowBytes(g.input_bits);
+-            scoped=!g.next_client || !window?kIOReturnNoResources:core->setScope(base,GpuClientVaStart,window);
++            const uint64_t start=g.info && g.info->va_start?g.info->va_start:GpuClientVaStart;
++            const uint64_t window=clientWindowBytes(g.input_bits,start,g.info);
++            scoped=!g.next_client || !window?kIOReturnNoResources:core->setScope(base,start,window);
+         } else scoped=core->setScope(0,0,0);
+         if(scoped==kIOReturnSuccess) {
+             if(!kernel)++g.next_client;
+@@ -906,6 +965,7 @@ IOReturn AGXDeviceUserClient::run(uint32_t method,const void *input,size_t input
+     uint64_t lockClock[LockClockWords]={};
+     const uint64_t entered=mach_absolute_time();
+     const IOReturn status=runTimed(method,input,input_size,output,output_size,lockClock);
++    noteKmdStatus(method,status,input,input_size);
+     if(NativeAdrenoCallRec *ring=native_adreno_call_ring) {
+         const uint32_t held=microseconds(0,lockClock[LockHeld])/16;
+         const uint32_t n=__atomic_fetch_add(&native_adreno_call_count,1,__ATOMIC_RELAXED);
+@@ -1088,8 +1148,11 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
+         native_adreno_metal_diag.ext_status=uint32_t(kIOReturnUnsupported);
+         return kIOReturnUnsupported;
+     }
++    const uint32_t failBefore=__atomic_load_n(&native_adreno_kmd_fail.count,__ATOMIC_RELAXED);
+     const IOReturn result=IOUserClient::externalMethod(selector,arguments,const_cast<IOExternalMethodDispatch *>(&table[selector-1]),
+         target?target:this,reference);
++    if(result!=kIOReturnSuccess && __atomic_load_n(&native_adreno_kmd_fail.count,__ATOMIC_RELAXED)==failBefore)
++        noteKmdStatus(selector,result,arguments?arguments->structureInput:nullptr,arguments?arguments->structureInputSize:0);
+     native_adreno_metal_diag.ext_status=uint32_t(result);
+     return result;
+ }
+diff --git a/NativeAdrenoSubmit.cpp b/NativeAdrenoSubmit.cpp
+index 8e78a16..d00b24e 100644
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -58,6 +58,25 @@ extern "C" {volatile uint32_t native_adreno_stall[2+NativeAdrenoRingStallWords];
+  * idle, is a job waiting for the switch, not a CP that stopped. */
+ extern "C" {volatile uint32_t native_adreno_stall_ring[10];}
+ extern "C" {volatile uint32_t native_adreno_switch_timeout[2][30];volatile uint32_t native_adreno_switch_timeouts;}
++struct NativeAdrenoSubmitFailDiag {
++    uint32_t seq, why, idx, count, queue, reserved, perms, flags;
++    uint64_t wait_fence, handle, wire_iova, wire_bytes, bo_iova, bo_bytes;
++};
++extern "C" { NativeAdrenoSubmitFailDiag native_adreno_submit_fail; }
++extern "C" void native_adreno_note_submit_fail(uint32_t why,uint32_t idx,uint32_t count,uint32_t queue,uint32_t reserved,
++    uint64_t wait_fence,uint64_t handle,uint64_t wire_iova,uint64_t wire_bytes,uint64_t bo_iova,uint64_t bo_bytes,
++    uint32_t perms,uint32_t flags)
++{
++    const uint32_t next=native_adreno_submit_fail.seq+1u;
++    if(next==1u || native_adreno_submit_fail.why==0) {
++        native_adreno_submit_fail.why=why;native_adreno_submit_fail.idx=idx;native_adreno_submit_fail.count=count;
++        native_adreno_submit_fail.queue=queue;native_adreno_submit_fail.reserved=reserved;native_adreno_submit_fail.perms=perms;
++        native_adreno_submit_fail.flags=flags;native_adreno_submit_fail.wait_fence=wait_fence;native_adreno_submit_fail.handle=handle;
++        native_adreno_submit_fail.wire_iova=wire_iova;native_adreno_submit_fail.wire_bytes=wire_bytes;
++        native_adreno_submit_fail.bo_iova=bo_iova;native_adreno_submit_fail.bo_bytes=bo_bytes;
++    }
++    __atomic_store_n(&native_adreno_submit_fail.seq,next,__ATOMIC_RELEASE);
++}
+ /* 16 words of the IB at start, from 12 dwords before the dword the thread has reached (size minus what remains). */
+ static void peekIb(const NativeAdrenoVm *vm,uint64_t start,uint32_t size,uint32_t remaining,volatile uint32_t *slot)
+ {
+@@ -250,6 +269,58 @@ extern "C" {volatile uint64_t native_adreno_submit_first_poison[8];}
+  * truncation, and do not alter fault handling. Finally: actual TTBR read status,
+  * TTBR0/1 and ten fields describing matches in the last 256 successful unmaps. */
+ extern "C" {volatile uint64_t native_adreno_submit_fault_jobs[8][36];volatile uint32_t native_adreno_submit_fault_jobs_count;}
++extern "C" {volatile uint64_t native_adreno_fault_ib_sample[6];}
++extern "C" {volatile uint64_t native_adreno_fault_ib_diag[16];}
++static uint64_t faultIbAddress;
++static uint32_t faultIbRemaining;
++
++extern "C" void native_adreno_note_fault_ib(uint64_t address, uint32_t remaining)
++{
++    faultIbRemaining = remaining;
++    __atomic_store_n(&faultIbAddress, address, __ATOMIC_RELEASE);
++}
++
++// Compare only a command window inside a live, validated, submitted IB.
++// Report counts of adjacent low/high words, without dumping command contents.
++static void sampleFaultIb(const NativeAdrenoVm &space, const uint32_t *packets, size_t count,
++                          uint64_t fault, uint64_t alias, uint32_t fence)
++{
++    if (native_adreno_fault_ib_sample[0] || !fault || (fault >> 32) ||
++        (alias && uint32_t(alias) != fault))
++        return;
++    const uint64_t ib = __atomic_load_n(&faultIbAddress, __ATOMIC_ACQUIRE);
++    if (!ib || (ib & 3) || !faultIbRemaining)
++        return;
++    for (size_t i = 0; i + 3 < count; ++i) {
++        if (!indirectBuffer(packets[i]) ||
++            ((uint64_t(packets[i+2]) << 32) | packets[i+1]) != ib)
++            continue;
++        const uint32_t dwords = packets[i+3] & 0xfffff;
++        if (faultIbRemaining > dwords)
++            return;
++        constexpr uint32_t Window = 65;
++        const uint32_t cursor = dwords - faultIbRemaining;
++        const uint32_t start = cursor > Window / 2 ? cursor - Window / 2 : 0;
++        const uint32_t sample = dwords - start < Window ? dwords - start : Window;
++        uint32_t words[Window] = {};
++        if (space.peekWordsUncached(ib + 4ull * start, words, sample))
++            return;
++        unsigned truncated = 0, full = 0;
++        for (uint32_t n = 0; n + 1 < sample; ++n) {
++            if (words[n] == fault) {
++                truncated += words[n+1] == 0;
++                full += alias && words[n+1] == uint32_t(alias >> 32);
++            }
++        }
++        native_adreno_fault_ib_sample[1] = ib;
++        native_adreno_fault_ib_sample[2] = start;
++        native_adreno_fault_ib_sample[3] = sample;
++        native_adreno_fault_ib_sample[4] = truncated;
++        native_adreno_fault_ib_sample[5] = full;
++        __atomic_store_n(&native_adreno_fault_ib_sample[0], fence, __ATOMIC_RELEASE);
++        return;
++    }
++}
+ __attribute__((noinline)) IOReturn NativeAdrenoSubmit::poison()
+ {
+     uint64_t empty=0;
+@@ -280,6 +351,42 @@ __attribute__((noinline)) IOReturn NativeAdrenoSubmit::poison()
+                     }
+                 }
+                 space->faultAliases(address,row+15);
++                if(!tableStatus && tables[0]==space->ttbr0()) {
++                    sampleFaultIb(*space,job.words,job.word_count,address,row[15]==1?row[18]:0,job.fence);
++                    if(!native_adreno_fault_ib_diag[0]) {
++                        const uint64_t ib=__atomic_load_n(&faultIbAddress,__ATOMIC_ACQUIRE);
++                        native_adreno_fault_ib_diag[1]=job.word_count;
++                        if(job.word_count>=4) {
++                            native_adreno_fault_ib_diag[2]=(uint64_t(job.words[2])<<32)|job.words[1];
++                            native_adreno_fault_ib_diag[3]=job.words[3]&0xfffffu;
++                        }
++                        uint64_t stage=1;
++                        if(ib && !(ib&3) && faultIbRemaining) {
++                            for(size_t k=0;k+3<job.word_count;++k) {
++                                if(!indirectBuffer(job.words[k]) ||
++                                   ((uint64_t(job.words[k+2])<<32)|job.words[k+1])!=ib)continue;
++                                stage=2;
++                                const uint32_t dw=job.words[k+3]&0xfffffu;
++                                if(faultIbRemaining<=dw) {
++                                    stage=3;
++                                    const uint32_t cursor=dw-faultIbRemaining;
++                                    const uint32_t ws=cursor>6?cursor-6:0;
++                                    const uint32_t take=dw-ws<12?dw-ws:12;
++                                    uint32_t tmp[12]={};
++                                    const IOReturn prc=space->peekWordsUncached(ib+4ull*ws,tmp,take);
++                                    if(!prc) {
++                                        for(uint32_t w=0;w<take;++w)native_adreno_fault_ib_diag[4+w]=tmp[w];
++                                        stage=4ULL|(uint64_t(cursor)<<16)|(uint64_t(ws)<<36);
++                                    } else {
++                                        stage=0x80000000ULL|uint32_t(prc);
++                                    }
++                                }
++                                break;
++                            }
++                        }
++                        native_adreno_fault_ib_diag[0]=stage;
++                    }
++                }
+                 row[23]=uint32_t(tableStatus);row[24]=tables[0];row[25]=tables[1];
+                 space->faultUnmapped(address,row+26);
+                 for(unsigned i=0;i<36;++i)native_adreno_submit_fault_jobs[n][i]=row[i];
+@@ -620,7 +727,10 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
+     if(!attached_ || poisoned_)return kIOReturnNotReady;
+     /* msm_ioctl_gem_submit refuses a VM a hang made unusable. */
+     if(vm->unusable())return kIOReturnNotPermitted;
+-    if(!buffers || !count || count>SubmitMaxBuffers)return kIOReturnBadArgument;
++    if(!buffers || !count || count>SubmitMaxBuffers) {
++        native_adreno_note_submit_fail(7u,0u,(uint32_t)count,(uint32_t)queue,0u,0ULL,0ULL,0ULL,0ULL,0ULL,0ULL,0u,0u);
++        return kIOReturnBadArgument;
++    }
+     /* The phases' clock: each lap takes the time since the one before; an accepted submission adds them to native_adreno_submit_us. */
+     uint64_t lap_us=clock && clock->now_us?clock->now_us(clock->cookie):0,laps[6]={};
+     const uint64_t began_us=lap_us;
+@@ -639,13 +749,22 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
+     static_assert(sizeof(scratch_words_)/sizeof(scratch_words_[0])>=SubmitMaxBuffers*(1+SubmitIbWords),"ring words");
+     for(size_t i=0;i<count;++i) {
+         const NativeAdrenoSubmitBuffer &buffer=buffers[i];
+-        if(!buffer.handle || !buffer.bytes || (buffer.bytes&3) || buffer.bytes>SubmitMaxIbBytes)
++        if(!buffer.handle || !buffer.bytes || (buffer.bytes&3) || buffer.bytes>SubmitMaxIbBytes) {
++            native_adreno_note_submit_fail(8u,(uint32_t)i,(uint32_t)count,(uint32_t)queue,0u,0ULL,buffer.handle,buffer.iova,buffer.bytes,0ULL,0ULL,0u,0u);
+             return kIOReturnBadArgument;
++        }
+         uint64_t iova=0;size_t bytes=0;unsigned permissions=0;
+         IOReturn status=vm_->describe(buffer.handle,&iova,&bytes,&permissions);
+-        if(status)return status;
++        if(status) {
++            if(status==kIOReturnBadArgument)
++                native_adreno_note_submit_fail(9u,(uint32_t)i,(uint32_t)count,(uint32_t)queue,0u,0ULL,buffer.handle,buffer.iova,buffer.bytes,iova,bytes,permissions,0u);
++            return status;
++        }
+         if(!(permissions&ArmSmmu4KRead) || buffer.iova<iova ||
+-            buffer.iova-iova>bytes || buffer.bytes>bytes-(buffer.iova-iova))return kIOReturnBadArgument;
++            buffer.iova-iova>bytes || buffer.bytes>bytes-(buffer.iova-iova)) {
++            native_adreno_note_submit_fail(10u,(uint32_t)i,(uint32_t)count,(uint32_t)queue,0u,0ULL,buffer.handle,buffer.iova,buffer.bytes,iova,bytes,permissions,0u);
++            return kIOReturnBadArgument;
++        }
+         uint32_t header=0;
+         if(AdrenoPM4Type7(SubmitIndirectBuffer,SubmitIbWords,&header)!=AdrenoPM4Success)
+             return poison();
+diff --git a/NativeAdrenoUserClient.cpp b/NativeAdrenoUserClient.cpp
+index 44524b8..a64bc3b 100644
+--- a/NativeAdrenoUserClient.cpp
++++ b/NativeAdrenoUserClient.cpp
+@@ -43,6 +43,9 @@ static void noteImport(IOReturn status,uint32_t stage,uint64_t bytes,uint64_t ad
+ #include <IOKit/IOLib.h>
+ #include <string.h>
+ extern "C" {volatile uint32_t native_adreno_window_overflow[4][3];}   /* {count, last size KiB, last end MiB} per client window */
++extern "C" void native_adreno_note_submit_fail(uint32_t why,uint32_t idx,uint32_t count,uint32_t queue,uint32_t reserved,
++    uint64_t wait_fence,uint64_t handle,uint64_t wire_iova,uint64_t wire_bytes,uint64_t bo_iova,uint64_t bo_bytes,
++    uint32_t perms,uint32_t flags);
+ NativeAdrenoUserClient::Entry *NativeAdrenoUserClient::find(uint64_t handle)
+ {
+     const uint32_t index=entry_count_?index_.find(handle):UINT32_MAX;
+@@ -413,26 +416,51 @@ IOReturn NativeAdrenoUserClient::setPriority(uint32_t foreground,uint32_t backgr
+ IOReturn NativeAdrenoUserClient::submit(const NativeAdrenoAbiSubmit *request,
+     NativeAdrenoAbiSubmitReply *reply,const NativeAdrenoRingClock *clock)
+ {
+-    if(!request || !reply)return kIOReturnBadArgument;reply->fence=0;
++    if(!request || !reply) {
++        native_adreno_note_submit_fail(1u,0u,0u,0u,0u,0ULL,0ULL,0ULL,0ULL,0ULL,0ULL,0u,0u);
++        return kIOReturnBadArgument;
++    }
++    reply->fence=0;
+     if(!open_)return kIOReturnNotReady;
+     if(!request->buffer_count || request->buffer_count>NativeAdrenoAbiMaxBuffers ||
+-        request->reserved)return kIOReturnBadArgument;
+-    if(request->queue>=queue_capacity_ || !queues_[request->queue].active)
++        request->reserved) {
++        native_adreno_note_submit_fail(2u,0u,request->buffer_count,request->queue,request->reserved,request->wait_fence,0ULL,0ULL,0ULL,0ULL,0ULL,0u,0u);
+         return kIOReturnBadArgument;
++    }
++    if(request->queue>=queue_capacity_ || !queues_[request->queue].active) {
++        native_adreno_note_submit_fail(3u,0u,request->buffer_count,request->queue,queue_capacity_,request->wait_fence,0ULL,0ULL,0ULL,0ULL,0ULL,0u,request->queue<queue_capacity_ && queues_[request->queue].active?1u:0u);
++        return kIOReturnBadArgument;
++    }
+     if(request->wait_fence) {
+-        if(!clock)return kIOReturnBadArgument;
++        if(!clock) {
++            native_adreno_note_submit_fail(4u,0u,request->buffer_count,request->queue,0u,request->wait_fence,0ULL,0ULL,0ULL,0ULL,0ULL,0u,1u);
++            return kIOReturnBadArgument;
++        }
+         const uint32_t wait_us=request->wait_timeout_ns==0?0:
+             (request->wait_timeout_ns>UINT64_C(0xffffffff)*1000u?0xffffffffu:
+             (uint32_t)(request->wait_timeout_ns/1000));
+         const IOReturn waited=submit_->observeFence((uint32_t)request->wait_fence,clock,wait_us);
+-        if(waited)return waited;
++        if(waited) {
++            if(waited==kIOReturnBadArgument)
++                native_adreno_note_submit_fail(4u,0u,request->buffer_count,request->queue,0u,request->wait_fence,0ULL,0ULL,0ULL,0ULL,0ULL,0u,2u);
++            return waited;
++        }
+     }
+     NativeAdrenoSubmitBuffer *buffers=submit_buffers_;
+     for(uint32_t i=0;i<request->buffer_count;++i) {
+         const NativeAdrenoAbiSubmitBuffer &wire=request->buffers[i];
+-        if(!wire.bytes || (wire.bytes&3))return kIOReturnBadArgument;
++        if(!wire.bytes || (wire.bytes&3)) {
++            native_adreno_note_submit_fail(5u,i,request->buffer_count,request->queue,0u,request->wait_fence,wire.handle,wire.iova,wire.bytes,0ULL,0ULL,0u,0u);
++            return kIOReturnBadArgument;
++        }
+         Entry *entry=find(wire.handle);
+-        if(!entry || !entry->mapped_state)return kIOReturnBadArgument;
++        if(!entry || !entry->mapped_state) {
++            const uint32_t flags=(entry?1u:0u)|(entry && entry->used?2u:0u)|(entry && entry->mapped_state?4u:0u)|
++                (entry && entry->unreleasable?8u:0u)|(entry && entry->imported?16u:0u);
++            native_adreno_note_submit_fail(6u,i,request->buffer_count,request->queue,0u,request->wait_fence,wire.handle,wire.iova,wire.bytes,
++                entry?entry->iova:0ULL,entry?entry->memory.bytes():0ULL,0u,flags);
++            return kIOReturnBadArgument;
++        }
+         buffers[i]={entry->mapped,wire.iova,(size_t)wire.bytes};
+     }
+     uint32_t fence=0;
