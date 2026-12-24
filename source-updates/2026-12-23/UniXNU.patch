@@ -1,0 +1,13 @@
+diff --git a/scripts/unixnu/feeds.py b/scripts/unixnu/feeds.py
+index a20e9fe..aca1374 100644
+--- a/scripts/unixnu/feeds.py
++++ b/scripts/unixnu/feeds.py
+@@ -211,7 +211,7 @@ def update_submodules(ctx):
+     if getattr(ctx, 'soc', None):
+         bases.append(ctx.soc.path)
+     for base in bases:
+-        if not (base / '.gitmodules').is_file():
++        if not (base / '.gitmodules').is_file() or not (base / '.git').exists():
+             continue
+         log(f'submodules {base}')
+         # A submodule with modified tracked files is under local development; leave its checkout alone.

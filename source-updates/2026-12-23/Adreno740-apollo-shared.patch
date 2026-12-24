@@ -1,0 +1,77 @@
+diff --git a/NativeAdrenoSubmit.cpp b/NativeAdrenoSubmit.cpp
+index d00b24e..1fd1ce9 100644
+--- a/NativeAdrenoSubmit.cpp
++++ b/NativeAdrenoSubmit.cpp
+@@ -1230,7 +1230,8 @@ bool NativeAdrenoSubmit::madeProgress()
+ {
+     if(progress_retries_>=3)return false;
+     uint32_t state[6]={},bv[5]={};
+-    if(ring(0)->progressState(state) || ring(0)->bvProgressState(bv))return false;
++    /* A650 has one CP. Its unsupported BV read must not discard live CP progress. */
++    if(ring(0)->progressState(state) || (!ring(0)->isA650() && ring(0)->bvProgressState(bv)))return false;
+     bool progress=false;
+     for(unsigned i=0;i<6;++i)if(state[i]!=last_cp_[i])progress=true;
+     for(unsigned i=0;i<5;++i)if(bv[i]!=last_bv_[i])progress=true;   /* BR may be waiting for a visibility pass BV still runs */
+diff --git a/README.md b/README.md
+index ed5fc63..808e2cd 100644
+--- a/README.md
++++ b/README.md
+@@ -46,6 +46,10 @@ and secondary rings are refused. Completion requires the hardware fence,
+ RPTR/idle state and successful fault/protection reads. Exhausted AHB write
+ retries poison this backend. The default A740 path keeps its existing policy.
+ 
++For hang detection, the A650 uses primary CP progress. Its single command
++processor has no BV progress registers. The submit host fixture exercises
++progress, hang detection and replay with the original fence number.
++
+ The existing A740 ring suite and new A650 packet/monitor/failed-read controls
+ pass ASan/UBSan; native XNU12377.121.6 compilation passes. The x86 test adapts
+ an unchanged ARM preemption barrier in a private helper copy. This backend
+diff --git a/tests/test_submit.cpp b/tests/test_submit.cpp
+index e2472d5..96db0fd 100644
+--- a/tests/test_submit.cpp
++++ b/tests/test_submit.cpp
+@@ -110,7 +110,9 @@ static int exposed(Path &p,bool write_combined=false)
+     if(p.object.allocate(8192,40,false,8192))return kIOReturnNoMemory;
+     if(write_combined && p.object.makeWriteCombined())return kIOReturnNoMemory;
+     if(p.vm.map(&p.object,0,0x800000,3,0,2,&p.handle))return kIOReturnBadArgument;
+-    if(p.ring.attach(&ringio,&ringcache,ringmem,sizeof(ringmem),0x100000,fencemem,sizeof(fencemem),0x108000))
++    NativeAdrenoRingIo io=ringio;
++    if(p.ring.isA650())io.health=[](void *) {return 0;};
++    if(p.ring.attach(&io,&ringcache,ringmem,sizeof(ringmem),0x100000,fencemem,sizeof(fencemem),0x108000))
+         return kIOReturnBadArgument;
+     return p.submit.attach(&p.vm,&p.ring);
+ }
+@@ -357,6 +359,32 @@ int main()
+         CHECK(native_adreno_stall_fault[16]==0x123416 && native_adreno_stall_fault[17]==64 && native_adreno_stall_fault[30]==1);
+         std::puts("PASS hang snapshot searches the job's fault address and nearest base");
+     }
++    /* A650 has no BV pipe. Moving CP state defers recovery, then a stuck
++     * CP drops the hung fence and replays the following fence in sequence. */
++    {
++        Path p;CHECK(p.ring.selectA650Polled()==kIOReturnSuccess);
++        CHECK(exposed(p)==kIOReturnSuccess);
++        NativeAdrenoSubmitBuffer buffer{p.handle,0x800000,4096};
++        uint32_t fence=0;
++        for(uint32_t n=1;n<=2;++n)CHECK(p.submit.submit(&buffer,1,0,&fence)==0 && fence==n);
++        bool hung=true;
++        for(uint32_t tick=1;tick<=2;++tick) {
++            cp.regs[0x0928]=0x1000*tick;
++            CHECK(p.submit.hangCheck(&hung)==0 && !hung);
++        }
++        CHECK(p.submit.hangCheck(&hung)==0 && hung);
++        uint32_t restarted=0;
++        auto restart=[](void *cookie,NativeAdrenoRing *ring,uint32_t completed)->IOReturn {
++            *static_cast<uint32_t *>(cookie)=completed;
++            return ring->restart(completed);
++        };
++        NativeAdrenoRecovery result{};
++        CHECK(p.submit.recover(restart,&restarted,&ringclock,&result)==0);
++        CHECK(restarted==1 && result.fence==1 && result.replayed==1 && p.ring.lastSubmitted()==2);
++        fencemem[1]=2;cp.regs[0x0806]=cp.regs[0x0807];
++        CHECK(p.submit.retireCompleted()==0 && p.submit.outstanding()==0);
++        std::puts("PASS A650 CP progress, hang detection and replay with the original fence");
++    }
+     /* msm hangcheck: no fence progress with work pending is a hang once the CP state stops moving or after three progress retries; recovery
+      * marks the guilty job's VM, moves the fence past it, restarts the ring and replays the later jobs with their own fences. */
+     {

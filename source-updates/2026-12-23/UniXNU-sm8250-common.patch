@@ -1,0 +1,161 @@
+diff --git a/kits/Sm8250GpuProbe/GmuGxPower.h b/kits/Sm8250GpuProbe/GmuGxPower.h
+index 7b25230..9f9560c 100644
+--- a/kits/Sm8250GpuProbe/GmuGxPower.h
++++ b/kits/Sm8250GpuProbe/GmuGxPower.h
+@@ -92,6 +92,7 @@ struct GxPowerIo {
+  bool (*measureClock)(void *, uint32_t select, uint32_t *hz);
+  bool (*nowUs)(void *, uint64_t *outUs);
+  void (*delayUs)(void *, unsigned us);
++ uint32_t bandwidthKbps = 0u; // peak DDR vote while GX is on; 0 keeps the off-only table
+ };
+ 
+ enum GxPowerResult {
+@@ -126,7 +127,7 @@ struct GxPowerObservation {
+  AdrenoHfiStartupStatus startupStatus;
+  uint32_t mc0Address, sh0Address, acvAddress;
+  uint32_t gfxBytes, cxBytes, mxBytes;
+- uint32_t requestedKhz;
++ uint32_t requestedKhz, bandwidthKbps; // bandwidthKbps: 0 when no DDR vote is made
+  uint32_t voteAckHeader, voteFwError;
+  uint32_t sptpracBefore, sptpracAfter, gxGdscrBefore, gxGdscrAfter;
+  uint32_t gmu2HostAfterGrant, rpmhPowerStateAfterGrant, grantPolls;
+@@ -222,7 +223,7 @@ inline bool runGxOnHfiReady(void *cookie, GmuBootObservation &bootObs,
+  // 2. Vote for target GPU OPP and GMU OPP 1 (200 MHz).
+  uint32_t ackBuf[16] = {};
+  size_t ackWords = 0;
+- const uint32_t votePayload[3] = {1u, io.speedIndex, HfiNoIndex};
++ const uint32_t votePayload[3] = {1u, io.speedIndex, obs.bandwidthKbps ? 1u : HfiNoIndex};
+  AdrenoHfiStatus voteRes = AdrenoHfiExchange(
+   &bootObs.hfi, HfiGxBwPerfVoteId, votePayload, 3u,
+   2000u, hfiExchangeWaitOnce, ackBuf, 16u, &ackWords, &obs.voteFwError);
+@@ -413,6 +414,22 @@ inline GxPowerResult runGmuGxPowerSession(
+  obs.startupConfig.ddr_data[0][1] = 0x40000000u;
+  obs.startupConfig.ddr_data[0][2] = 0x40000000u;
+  obs.requestedKhz = uint32_t(gpuHz[io.speedIndex] / 1000ULL);
++ if (io.bandwidthKbps) {
++  // Bus widths and the ACV mask are Linux's sm8250 interconnect values; unit, width and VCD come from cmd_db.
++  // SH0 first: MC0 and ACV share a VCD, and the last command of each VCD commits it.
++  AdrenoHfiBcm bcms[3] = {};
++  bcms[0].address = sh0.address; bcms[0].buswidth = 16u;
++  bcms[1].address = mc0.address; bcms[1].buswidth = 4u;
++  bcms[2].address = acv.address; bcms[2].fixed = 1u; bcms[2].perfmode = 8u; bcms[2].perfmode_kbps = io.bandwidthKbps;
++  const uint32_t kbps[2] = {0u, io.bandwidthKbps};
++  // Unusable aux data keeps the off-only table: the GPU still starts, and bandwidthKbps reports 0.
++  if (AdrenoHfiBcmAux(&bcms[0], sh0.aux, sh0.auxBytes) == AdrenoHfiStartupSuccess &&
++      AdrenoHfiBcmAux(&bcms[1], mc0.aux, mc0.auxBytes) == AdrenoHfiStartupSuccess &&
++      AdrenoHfiBcmAux(&bcms[2], acv.aux, acv.auxBytes) == AdrenoHfiStartupSuccess &&
++      AdrenoHfiBuildBandwidth(kbps, 2u, bcms, 3u, A650CnocBcmAddress, &obs.startupConfig) == AdrenoHfiStartupSuccess) {
++   obs.bandwidthKbps = io.bandwidthKbps;
++  }
++ }
+ 
+  if (AdrenoHfiStartupValidate(&obs.startupConfig) != AdrenoHfiStartupSuccess) {
+   return GxPowerConfigInvalid;
+diff --git a/kits/Sm8250GpuProbe/NativeGpuCoreCp.cpp b/kits/Sm8250GpuProbe/NativeGpuCoreCp.cpp
+index 4bd1709..71d92f3 100644
+--- a/kits/Sm8250GpuProbe/NativeGpuCoreCp.cpp
++++ b/kits/Sm8250GpuProbe/NativeGpuCoreCp.cpp
+@@ -145,9 +145,13 @@ void logVal(const char *name, uint64_t v) {
+ } // namespace
+ 
+ extern "C" bool native_sm8250_gpu_core_cp(bool qualified) {
++ unsigned speed = 1; // 305 MHz
+  int mode = 0, delivery = 0, disabled = 0, lease = 0, gmuBoot = 0, gxPower = 0, zapAuth = 0, metaOnly = 0;
+  PE_parse_boot_argn("sm8250-gpu-core-cp", &mode, sizeof(mode));
+  if (!mode) return true;
++ PE_parse_boot_argn("sm8250-gpu-speed", &speed, sizeof(speed));
++ uint32_t bandwidthKbps = 0; // no DDR vote
++ PE_parse_boot_argn("sm8250-gpu-bw-kbps", &bandwidthKbps, sizeof(bandwidthKbps));
+  PE_parse_boot_argn("sm8250-gpu-irq-delivery", &delivery, sizeof(delivery));
+  PE_parse_boot_argn("sm8250-gpu-disabled-lease", &disabled, sizeof(disabled));
+  PE_parse_boot_argn("sm8250-gpu-smmu-lease", &lease, sizeof(lease));
+@@ -205,8 +209,8 @@ extern "C" bool native_sm8250_gpu_core_cp(bool qualified) {
+     readGmu32, writeGmu32, readGbif32, writeGbif32, readRscc32, writeRscc32, readPdc32, writePdc32,
+     readGxGdscr, delay100us
+    },
+-   reinterpret_cast<const uint8_t *>(coreAccess.cmdDb), 0x20000u, 1u,
+-   readGpu32, measureClock, nowUs, delayUs
++   reinterpret_cast<const uint8_t *>(coreAccess.cmdDb), 0x20000u, speed,
++   readGpu32, measureClock, nowUs, delayUs, bandwidthKbps
+   },
+   {
+    &coreAccess,
+diff --git a/kits/Sm8250GpuProbe/README.md b/kits/Sm8250GpuProbe/README.md
+index 5c558eb..d920902 100644
+--- a/kits/Sm8250GpuProbe/README.md
++++ b/kits/Sm8250GpuProbe/README.md
+@@ -357,3 +357,9 @@ invariant drift and stream-observation failure. The native observer logs bounded
+ bank/changed-slot records; it performs no extra MMIO, clears no fault and changes
+ no acceptance/recovery policy. Host injection covers all six classifications and
+ once-only reporting. Hardware qualification is pending.
++
++`sm8250-gpu-speed=<1..6>` selects the GPU level of `sm8250-gpu-core-cp` sessions, the persistent
++service included (305, 400, 441.6, 490, 525, 587 MHz; default 1). The levels are those of speed bin 0.
++
++`sm8250-gpu-bw-kbps=<peak kB/s>` adds a DDR/LLCC vote the GMU holds while GX is on (default 0: none).
++Unit, width and VCD come from cmd-db; unusable cmd-db data keeps the off-only table.
+diff --git a/kits/Sm8250GpuProbe/test_gx_power.cpp b/kits/Sm8250GpuProbe/test_gx_power.cpp
+index 2e82aff..c7e4c33 100644
+--- a/kits/Sm8250GpuProbe/test_gx_power.cpp
++++ b/kits/Sm8250GpuProbe/test_gx_power.cpp
+@@ -120,6 +120,7 @@ struct FakeHost {
+  uint64_t timeUs = 1000ULL;
+  uint32_t seenHfiIds[16] = {};
+  unsigned seenHfiCount = 0;
++ uint32_t lastBwIndex = 0;
+ 
+  FakeHost() {
+   gmu[GmuCm3SysresetOffset / 4u] = 1u;
+@@ -156,9 +157,11 @@ struct FakeHost {
+   putRec(0, "gfx.lvl", 0x30000u, gfxL, 8u, 0u);
+   putRec(1, "cx.lvl",  0x30010u, cxL,  5u, 32u);
+   putRec(2, "mx.lvl",  0x30020u, mxL,  4u, 64u);
+-  putRec(3, "MC0",     0x50000u, nullptr, 0u, 96u);
+-  putRec(4, "SH0",     0x50004u, nullptr, 0u, 96u);
+-  putRec(5, "ACV",     0x5007cu, nullptr, 0u, 96u);
++  // BCM aux: le32 unit, le16 width, u8 vcd, u8 reserved.
++  uint16_t mc0A[4] = {0x4240, 0xf, 4, 0}, sh0A[4] = {0x4240, 0xf, 16, 1}, acvA[4] = {0x4240, 0xf, 4, 0}; // unit 1000000
++  putRec(3, "MC0",     0x50000u, mc0A, 4u, 96u);
++  putRec(4, "SH0",     0x50004u, sh0A, 4u, 104u);
++  putRec(5, "ACV",     0x5007cu, acvA, 4u, 112u);
+  }
+ };
+ 
+@@ -331,6 +334,7 @@ void fakeGmuRespondToHfi(FakeHost &f) {
+  uint32_t hdr = shared[1024u + at0];
+  uint32_t words = (hdr >> 8) & 255u;
+  uint32_t id = hdr & 255u;
++ if (id == HfiGxBwPerfVoteId) f.lastBwIndex = shared[1024u + ((at0 + 3u) & 1023u)];
+  if (f.seenHfiCount < 16u) f.seenHfiIds[f.seenHfiCount++] = id;
+  v0[10] = (at0 + ((words + 3u) & ~3u)) & 1023u;
+ 
+@@ -480,6 +484,29 @@ int main() {
+   assert(runGmuGxPowerTest(makeIo(f), fw.data(), fw.size(), ls, o) == GxPowerSlumberFailed);
+   assert(!o.gxCollapsedAfterSlumber && o.clocksMustRetain && ls.clocksMustRetain && f.poolLive);
+  }
++ // 7. A DDR vote adds one level committed once per VCD, and the GX vote selects it; off by default.
++ {
++  FakeHost f; SmmuLeaseState ls = {}; GxPowerObservation o = {};
++  GxPowerIo io = makeIo(f); io.bandwidthKbps = 8368000u;
++  assert(runGmuGxPowerTest(io, fw.data(), fw.size(), ls, o) == GxPowerPassed);
++  const auto &c = o.startupConfig;
++  assert(o.bandwidthKbps == 8368000u && f.lastBwIndex == 1u && c.bandwidth_count == 2u && c.ddr_wait_mask == 5u);
++  assert(c.ddr_addresses[0] == 0x50004u && c.ddr_addresses[1] == 0x50000u && c.ddr_addresses[2] == 0x5007cu);
++  assert(c.ddr_data[0][0] == 0x40000000u && c.ddr_data[0][1] == 0u && c.ddr_data[0][2] == 0x40000000u);
++  assert(c.ddr_data[1][0] == (0x60000000u | 8368u << 14 | 8368u) &&
++         c.ddr_data[1][1] == (0x20000000u | 8368u << 14 | 8368u) && c.ddr_data[1][2] == 0x60000008u);
++  FakeHost g; SmmuLeaseState ls2 = {}; GxPowerObservation p = {};
++  assert(runGmuGxPowerTest(makeIo(g), fw.data(), fw.size(), ls2, p) == GxPowerPassed);
++  assert(!p.bandwidthKbps && g.lastBwIndex == HfiNoIndex && p.startupConfig.bandwidth_count == 1u);
++ }
++ // 8. Unusable BCM data keeps the off-only table instead of refusing to start the GPU.
++ {
++  FakeHost f; SmmuLeaseState ls = {}; GxPowerObservation o = {};
++  f.cmdDb[CmdDbHeaderBytes + 0x200u + 96u + 7u] = 1u;
++  GxPowerIo io = makeIo(f); io.bandwidthKbps = 8368000u;
++  assert(runGmuGxPowerTest(io, fw.data(), fw.size(), ls, o) == GxPowerPassed);
++  assert(!o.bandwidthKbps && f.lastBwIndex == HfiNoIndex && o.startupConfig.bandwidth_count == 1u);
++ }
+  puts("PASS: cmd_db ARC votes, HFI startup, GX grant/clock/RBBM reads, slumber and retention guards");
+  return 0;
+ }

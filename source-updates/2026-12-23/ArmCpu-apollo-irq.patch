@@ -1,0 +1,262 @@
+diff --git a/ArmCpu.cpp b/ArmCpu.cpp
+index 8e34a63..3cb261b 100644
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -505,6 +505,222 @@ void ArmCpu::enableGic (void)
+ }
+ 
+ 
++extern "C" void bootlog_stage (const char *);
++
++namespace {
++constexpr uint64_t kEpssBasePhys = 0x18591000ULL;
++constexpr uint64_t kEpssDomainSize = 0x1000ULL;
++constexpr unsigned kEpssDomains = 3;
++constexpr uint32_t kEpssDomainState = 0x20;
++constexpr uint32_t kEpssFreqTable = 0x100;
++constexpr uint32_t kEpssPerfState = 0x320;
++constexpr unsigned kEpssMaxRows = 40;
++constexpr uint32_t kXoKhz = 19200;
++constexpr uint32_t kAltKhz = 300000;
++
++constexpr uint64_t kTsens0TmPhys = 0x0c263000ULL;
++constexpr uint64_t kTsens1TmPhys = 0x0c265000ULL;
++constexpr uint32_t kTsensValid = 1u << 21;
++constexpr int32_t kThermalHot = 700;     // 70.0 C
++constexpr int32_t kThermalHotter = 800;  // 80.0 C
++constexpr int32_t kThermalCool = 620;    // 62.0 C
++
++IOMemoryMap *gEpssMaps[kEpssDomains];
++IOMemoryMap *gTsensMaps[2];
++uintptr_t gEpssBase[kEpssDomains];
++uintptr_t gTsensBase[2];
++uint32_t gEpssTop[kEpssDomains];
++uint32_t gEpssNow[kEpssDomains];
++uint32_t gEpssAllowed[kEpssDomains];
++uint32_t gEpssKhz[kEpssDomains][kEpssMaxRows];
++
++uintptr_t mapCpufreqMmio (uint64_t phys, IOMemoryMap **outMap)
++{
++  IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress (
++      static_cast<IOPhysicalAddress> (phys), static_cast<IOByteCount> (kEpssDomainSize), kIODirectionInOut);
++  if (desc == nullptr) { return 0; }
++  IOMemoryMap *map = desc->map (kIOMapAnywhere | kIOMapInhibitCache);
++  desc->release ();
++  if (map == nullptr) { return 0; }
++  uintptr_t vaddr = static_cast<uintptr_t> (map->getVirtualAddress ());
++  if (vaddr == 0) {
++    map->release ();
++    return 0;
++  }
++  *outMap = map;
++  return vaddr;
++}
++
++uint32_t readMmio32 (uintptr_t base, uint32_t offset)
++{
++  return *reinterpret_cast<volatile uint32_t *> (base + offset);
++}
++
++void writeMmio32 (uintptr_t base, uint32_t offset, uint32_t value)
++{
++  *reinterpret_cast<volatile uint32_t *> (base + offset) = value;
++}
++
++int32_t readTsens (uintptr_t tm, uint32_t n)
++{
++  if (tm == 0) { return -2730; }
++  for (unsigned attempt = 0; attempt < 16; attempt++) {
++    uint32_t status = readMmio32 (tm, 0xa0u + 4u * n);
++    if ((status & kTsensValid) != 0) {
++      int32_t tenths = static_cast<int32_t> (status << 20) >> 20;
++      if (tenths > 1500 || tenths < -400) { return -2730; }
++      return tenths;
++    }
++  }
++  return -2730;
++}
++
++void readTemps (int32_t *cpuOut, int32_t *gpuOut, int32_t *ddrOut)
++{
++  static const uint8_t kCpuSensors[] = { 1, 2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14 };
++  int32_t cpu = -2730, gpu = -2730, ddr = -2730;
++  if (gTsensBase[0] != 0) {
++    for (unsigned i = 0; i < sizeof (kCpuSensors); i++) {
++      int32_t t = readTsens (gTsensBase[0], kCpuSensors[i]);
++      if (t > cpu) { cpu = t; }
++    }
++    gpu = readTsens (gTsensBase[0], 15);
++  }
++  if (gTsensBase[1] != 0) {
++    int32_t t = readTsens (gTsensBase[1], 8);
++    if (t > gpu) { gpu = t; }
++    ddr = readTsens (gTsensBase[1], 3);
++  }
++  *cpuOut = cpu;
++  *gpuOut = gpu;
++  *ddrOut = ddr;
++}
++
++void setEpssRow (unsigned domain, uint32_t row)
++{
++  if (gEpssBase[domain] == 0 || row == gEpssNow[domain]) { return; }
++  writeMmio32 (gEpssBase[domain], kEpssPerfState, row);
++  gEpssNow[domain] = row;
++}
++
++void apolloThermalThread (void *, wait_result_t)
++{
++  char msg[128];
++  int32_t hottestSeen = -2730;
++  bool blindLogged = false;
++  for (uint32_t tick = 0;; tick++) {
++    int32_t cpu = -2730, gpu = -2730, ddr = -2730;
++    readTemps (&cpu, &gpu, &ddr);
++    int32_t hottest = cpu > gpu ? cpu : gpu;
++    if (ddr > hottest) { hottest = ddr; }
++    if (hottest > hottestSeen) { hottestSeen = hottest; }
++    if (cpu == -2730) {
++      for (unsigned d = 0; d < kEpssDomains; d++) {
++        uint32_t cap = gEpssTop[d] / 2;
++        if (gEpssAllowed[d] > cap) { gEpssAllowed[d] = cap; }
++      }
++      if (!blindLogged) {
++        blindLogged = true;
++        bootlog_stage ("Apollo thermal: no CPU sensor valid; capping EPSS at half table");
++      }
++    } else {
++      blindLogged = false;
++      if (hottest >= kThermalHot) {
++        for (unsigned d = 1; d < kEpssDomains; d++) {
++          if (gEpssAllowed[d] > 0) { gEpssAllowed[d]--; }
++        }
++        if (hottest >= kThermalHotter && gEpssAllowed[0] > 0) { gEpssAllowed[0]--; }
++      } else if (hottest < kThermalCool) {
++        for (unsigned d = 0; d < kEpssDomains; d++) {
++          if (gEpssAllowed[d] < gEpssTop[d]) { gEpssAllowed[d]++; }
++        }
++      }
++    }
++    for (unsigned d = 0; d < kEpssDomains; d++) {
++      setEpssRow (d, gEpssAllowed[d]);
++    }
++    if ((tick % 30) == 0) {
++      snprintf (msg, sizeof (msg),
++                "Apollo thermal: cpu=%d.%dC gpu=%d.%dC ddr=%d.%dC max=%d.%dC mhz=%u/%u/%u",
++                cpu / 10, (cpu % 10 < 0 ? -(cpu % 10) : cpu % 10),
++                gpu / 10, (gpu % 10 < 0 ? -(gpu % 10) : gpu % 10),
++                ddr / 10, (ddr % 10 < 0 ? -(ddr % 10) : ddr % 10),
++                hottestSeen / 10, (hottestSeen % 10 < 0 ? -(hottestSeen % 10) : hottestSeen % 10),
++                gEpssKhz[0][gEpssNow[0]] / 1000,
++                gEpssKhz[1][gEpssNow[1]] / 1000,
++                gEpssKhz[2][gEpssNow[2]] / 1000);
++      bootlog_stage (msg);
++    }
++    IOSleep (1000);
++  }
++}
++
++void apolloCpufreqStart (void)
++{
++  char msg[128];
++  unsigned boost = 0;
++  PE_parse_boot_argn ("apollo-cpufreq", &boost, sizeof (boost));
++  for (unsigned d = 0; d < kEpssDomains; d++) {
++    uintptr_t base = mapCpufreqMmio (kEpssBasePhys + d * kEpssDomainSize, &gEpssMaps[d]);
++    if (base == 0) {
++      snprintf (msg, sizeof (msg), "Apollo cpufreq: d%u map failed", d);
++      bootlog_stage (msg);
++      continue;
++    }
++    gEpssBase[d] = base;
++    uint32_t top = 0, topKhz = 0;
++    for (uint32_t row = 0; row < kEpssMaxRows; row++) {
++      uint32_t entry = readMmio32 (base, kEpssFreqTable + 4u * row);
++      uint32_t khz = (entry >> 30) ? (kXoKhz * (entry & 0xffu)) : kAltKhz;
++      if (row > 0 && khz <= topKhz) { break; }
++      top = row;
++      topKhz = khz;
++      gEpssKhz[d][row] = khz;
++    }
++    gEpssTop[d] = top;
++    uint32_t was = readMmio32 (base, kEpssPerfState);
++    if (was > top) { was = top; }
++    gEpssNow[d] = was;
++    gEpssAllowed[d] = was;
++    uint32_t stateMhz = (kXoKhz * (readMmio32 (base, kEpssDomainState) & 0xffu)) / 1000u;
++    snprintf (msg, sizeof (msg), "Apollo cpufreq: d%u boot row=%u state=%uMHz top=%u@%uMHz",
++              d, was, stateMhz, top, topKhz / 1000u);
++    bootlog_stage (msg);
++  }
++  if (boost != 1) { return; }
++  gTsensBase[0] = mapCpufreqMmio (kTsens0TmPhys, &gTsensMaps[0]);
++  gTsensBase[1] = mapCpufreqMmio (kTsens1TmPhys, &gTsensMaps[1]);
++  int32_t cpu = -2730, gpu = -2730, ddr = -2730;
++  readTemps (&cpu, &gpu, &ddr);
++  uint32_t wasRows[kEpssDomains] = {};
++  for (unsigned d = 0; d < kEpssDomains; d++) {
++    if (gEpssBase[d] == 0) { continue; }
++    wasRows[d] = gEpssNow[d];
++    uint32_t target = (cpu == -2730) ? (gEpssTop[d] / 2) : gEpssTop[d];
++    gEpssAllowed[d] = target;
++    writeMmio32 (gEpssBase[d], kEpssPerfState, target);
++    gEpssNow[d] = target;
++  }
++  IOSleep (20);
++  for (unsigned d = 0; d < kEpssDomains; d++) {
++    if (gEpssBase[d] == 0) { continue; }
++    uint32_t stateMhz = (kXoKhz * (readMmio32 (gEpssBase[d], kEpssDomainState) & 0xffu)) / 1000u;
++    snprintf (msg, sizeof (msg), "Apollo cpufreq: d%u set row=%u->%u state=%uMHz target=%uMHz",
++              d, wasRows[d], gEpssNow[d], stateMhz, gEpssKhz[d][gEpssNow[d]] / 1000u);
++    bootlog_stage (msg);
++  }
++  snprintf (msg, sizeof (msg), "Apollo cpufreq: init temp cpu=%d.%dC gpu=%d.%dC ddr=%d.%dC",
++            cpu / 10, (cpu % 10 < 0 ? -(cpu % 10) : cpu % 10),
++            gpu / 10, (gpu % 10 < 0 ? -(gpu % 10) : gpu % 10),
++            ddr / 10, (ddr % 10 < 0 ? -(ddr % 10) : ddr % 10));
++  bootlog_stage (msg);
++  thread_t th = nullptr;
++  if (kernel_thread_start (&apolloThermalThread, nullptr, &th) == KERN_SUCCESS) {
++    thread_deallocate (th);
++  }
++}
++} // namespace
++
+ bool ArmCpu::start (IOService *provider)
+ {
+   unsigned skip = 0;
+@@ -592,6 +808,7 @@ bool ArmCpu::start (IOService *provider)
+   registerService ();
+   __atomic_store_n (&gBootRegistered, 1U, __ATOMIC_RELEASE);
+   drainPending ();
++  apolloCpufreqStart ();
+   return true;
+ }
+ 
+@@ -660,13 +877,26 @@ static int64_t psciCall (bool hvc, uint64_t function, uint64_t a, uint64_t b, ui
+   return static_cast<int64_t> (x0);
+ }
+ 
++extern "C" void bootlog_stage (const char *);
++
+ void ArmCpu::startThread (void *argument, wait_result_t)
+ {
+   ArmCpu *self = static_cast<ArmCpu *> (argument);
++  // Delay secondary bring-up past bsd_init (dlil_init, display, USB, touch HID,
++  // and root-service matching) and stagger cores so PSCI CPU_ON and GIC init
++  // never race early single-core boot or each other.
++  IOSleep (2500 + self->logicalId * 150);
++  char msg[96];
++  snprintf (msg, sizeof (msg), "ArmCpu: starting cpu%u", self->logicalId);
++  bootlog_stage (msg);
+   armcpu_smp_step[self->logicalId] = 3;
+   // Kernels that leave the start to the driver block here until the new core reaches the scheduler; a core that never arrives only
+   // stalls this helper thread. Kernels that start a core when it registers return at once.
+   processor_start (self->machProcessor);
++  snprintf (msg, sizeof (msg), "ArmCpu: started cpu%u step=%u fail=%u psci=%d",
++            self->logicalId, armcpu_smp_step[self->logicalId],
++            armcpu_smp_fail[self->logicalId], armcpu_smp_psci_rc[self->logicalId]);
++  bootlog_stage (msg);
+   // Once every secondary core has started, the scheduler sets up its cluster edges (Edge migration and steal rules).
+   static uint32_t started = 0;
+   // armcpu-edge=0 leaves the Edge matrix all-disallowed (no thread moves between clusters). On iPadOS 27 the matrix fails the scheduler's
