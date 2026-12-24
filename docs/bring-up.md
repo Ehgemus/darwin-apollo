@@ -21,9 +21,9 @@
 | Firmware and USB | Menu appears and a reboot returns to Android | Pending |
 | CPU, interrupts, memory | Early console, timer, and expected cores and RAM | Pending |
 | Storage | Enumerate UFS and verify a read-only mount | Pending |
-| Userspace | Reach launchd, then SpringBoard on repeat boots | Pending |
-| Display and touch | Framebuffer output, brightness, touches at all edges and multitouch | Pending |
-| GPU | Hardware-rendered UI and a repeatable frame test | Pending |
+| Userspace | Reach launchd, then SpringBoard on repeat boots | One temporary RAM boot (`dec23-dmd`, iOS 27.0.1) completed Setup and reached the Home Screen and Settings; repeat runs, Apple Account setup, and persistent Data remain open (only Settings and Phone appear; Model Name is blank, Model/Serial read N/A) |
+| Display and touch | Framebuffer output, brightness, touches at all edges and multitouch | 1080x2400 framebuffer output, taps in Setup, and Hello swipe-up worked on one temporary RAM boot (`dec23-dmd`); Hello-screen lag, brightness control, and full edge/multitouch qualification remain open |
+| GPU | Hardware-rendered UI and a repeatable frame test | Metal through Turnip on A650 rendered the UI at ~20 completed presentations/s median (23 best, 520–752 s) in the `dec23-dmd` log (not a panel measurement) at 587 MHz; single jobs up to 1.1 s, Hello-screen lag, and repeat-run stability remain open |
 | Network | Wi-Fi joins and transfers data, Bluetooth pairs and reconnects, cellular services tested separately | Pending |
 | Audio and controls | Speaker, earpiece, microphone, volume keys and vibration | Pending |
 | Power | Charging, battery reporting, thermals, suspend and resume | Pending |
