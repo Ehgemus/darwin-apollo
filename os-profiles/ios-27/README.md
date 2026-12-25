@@ -12,7 +12,7 @@ The upstream baseline is the `ios-27.0.1-24A446` profile at device commit `9a3b8
 | SM8250 common baseline | `1f4c73454d989c113cb4c964b9091884299b8125` |
 | CPU compatibility | arm64e build with upstream compatibility patches |
 | Apollo display | LCD, sRGB |
-| Handset result | Completed Setup and reached the Home Screen and Settings during one temporary RAM boot (`dec23-dmd`) on the 6 GiB Mi 10T; repeat runs pending |
+| Handset result | Experimental temporary RAM boots on the 6 GiB Mi 10T reach the Home Screen with the built-in apps, Wi-Fi, Bluetooth earphones (ringtones), and battery level; smoother after core-to-core signal fix (`dec25-ipi1`, first frame 16.5 s in `dec25-boot1`); saved-Data app-list fix (`load2`) untested |
 
 The [tested board adaptation](../../docs/apollo-6gb.patch) adjusts the original memory window to this handset. The [bring-up report](../../docs/apollo-progress-2026-12-13.md) records the 4 GiB owned window, graphics tests, source revisions and remaining issues. [Upstream board](https://github.com/Pistachio-Project/UniXNU-apollo/blob/9a3b8b7b53b0fa8d859e40ccd92297f3fadc5b76/board.toml) · [Upstream porting record](https://github.com/Pistachio-Project/UniXNU-apollo/blob/9a3b8b7b53b0fa8d859e40ccd92297f3fadc5b76/porting.toml)
 
