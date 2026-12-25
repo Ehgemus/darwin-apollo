@@ -29,3 +29,5 @@
 | Power | Charging, battery reporting, thermals, suspend and resume | Battery level is read-only and reported within a point of Android (iOS 20%, Android 21% in `dec25-load1`). Charging status is inaccurate on a 500 mA USB port (shows charging while draining); charging control, suspend, and resume remain open |
 | Cameras and sensors | Capture from each camera and verify orientation and proximity | Pending |
 | Other peripherals | Check flashlight, fingerprint and NFC where present | Pending |
+
+For each run, record the date, hardware variant, stock firmware version, repository revisions, OS build, image SHA-256, test steps, observed result, and a path to the local log or a redacted excerpt. Keep host builds, RAM-boot results, and persistent-storage tests distinguishable.
