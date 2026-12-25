@@ -1,9 +1,10 @@
 # Darwin on Xiaomi Mi 10T (Apollo)
 
-**iOS 27.0.1 (24A446) completed Setup and reached the Home Screen and Settings on the Xiaomi Mi 10T.** On the 6 GiB Apollo handset, one temporary RAM boot (`dec23-dmd`) left Hello with swipe-up, completed Setup with working taps, and opened Settings > General > About (confirmed by handset photos). Live USB logging works. Repeat runs are still pending, so the port is not yet stable. We are continuing the port on UniXNU.
+**iOS 27.0.1 (24A446) reaches the Home Screen with Wi-Fi, Bluetooth earphones, battery level, and the built-in apps on the Xiaomi Mi 10T.** On the 6 GiB Apollo handset, temporary RAM boots join a WPA2 Wi-Fi network and load web pages in Safari, connect AirPods Pro 3 and play ringtones, show the battery level, and run much more smoothly after fixing core-to-core signals. Several runs completed their full 15 minutes, though the port is still experimental. Live USB logging works. We are continuing the port on UniXNU.
 
-The port uses the iPhone13,1 (iPhone 12 mini) userspace profile on the Snapdragon 865 / SM8250 hardware. Metal through Turnip drives the A650 GPU and reached about 20 completed presentations per second (median, 23 best, at 1080x2400) in the Home Screen run log. The current work is Hello-screen lag (single GPU jobs up to 1.1 s), repeat runs, and Wi-Fi.
+The port uses the iPhone13,1 (iPhone 12 mini) userspace profile on the Snapdragon 865 / SM8250 hardware. Metal through Turnip drives the A650 GPU at 1080x2400. The current work is confirming the saved-Data fix (`load2`, untested), then Bluetooth polish, speakers and microphones, and the SDX55 modem.
 
+- [December 25 source updates and test results](source-updates/2026-12-25/README.md)
 - [December 23 source updates and test results](source-updates/2026-12-23/README.md)
 - [December 15 source updates and test results](source-updates/2026-12-15/README.md)
 - [Bring-up results, source patches, tests and open issues](docs/apollo-progress-2026-12-13.md)
