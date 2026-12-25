@@ -1,0 +1,135 @@
+diff --git a/kits/Sm8250Ufs/Media.cpp b/kits/Sm8250Ufs/Media.cpp
+index 52d26fc..1f66be2 100644
+--- a/kits/Sm8250Ufs/Media.cpp
++++ b/kits/Sm8250Ufs/Media.cpp
+@@ -28,6 +28,7 @@ extern "C" void sm8250_verified_cache_insert(uint64_t, const void *);
+ extern "C" void sm8250_base_init(void) __asm__("__GLOBAL__sub_I_IOBlockStorageDevice.cpp");
+ extern "C" void sm8250_media_init(void) __asm__("__GLOBAL__sub_I_Media.cpp");
+ 
++extern "C" uint64_t sm8250_verify_ticks; // NativeUfs.cpp prints it
+ static const OSMetaClass *originalParent;
+ extern "C" const OSMetaClass *native_source_storage_parent(void) { return originalParent; }
+ 
+@@ -137,10 +138,11 @@ public:
+         uint64_t avail = regionEnd - (block + done);
+         fetch = uint32_t(avail > 16 ? 16 : avail);
+       }
+-      if (native_sm8250_ufs_read(block + done, fetch, bounce) ||
+-          !sm8250_verified_os_check(block + done, fetch, bounce)) {
+-        result = kIOReturnIOError; break;
+-      }
++      if (native_sm8250_ufs_read(block + done, fetch, bounce)) { result = kIOReturnIOError; break; }
++      const uint64_t start = __builtin_arm_rsr64("cntpct_el0");
++      const bool verified = sm8250_verified_os_check(block + done, fetch, bounce);
++      __atomic_fetch_add(&sm8250_verify_ticks, __builtin_arm_rsr64("cntpct_el0") - start, __ATOMIC_RELAXED);
++      if (!verified) { result = kIOReturnIOError; break; }
+       if (cacheThis) {
+         for (uint32_t b = 0; b < fetch; ++b)
+           sm8250_verified_cache_insert(block + done + b, bounce + b * 4096);
+diff --git a/kits/Sm8250Ufs/NativeUfs.cpp b/kits/Sm8250Ufs/NativeUfs.cpp
+index 0230c88..38e6041 100644
+--- a/kits/Sm8250Ufs/NativeUfs.cpp
++++ b/kits/Sm8250Ufs/NativeUfs.cpp
+@@ -21,6 +21,14 @@ extern "C" void bootlog_stage(const char *);
+ extern "C" void bootlog_poll(void);
+ using namespace sm8250ufs;
+ 
++// xnu-12377.121.6 vm/vm_page.h: 4 KiB page counts, read without a lock for the progress line only.
++extern "C" {
++extern unsigned int vm_page_free_count, vm_page_active_count, vm_page_inactive_count, vm_page_speculative_count,
++    vm_page_wire_count, vm_page_pageable_external_count, vm_page_pageable_internal_count;
++extern uint64_t sm8250_verify_ticks;
++uint64_t sm8250_verify_ticks;
++}
++
+ namespace {
+ constexpr unsigned kUcd = 4096, kRsp = 512, kPrdt = 1024, kData = 8192;
+ constexpr unsigned kBufferBytes = kData + kMaxTransferBytes;
+@@ -33,6 +41,9 @@ bool ready, poisoned;
+ bool isReady() { return __atomic_load_n(&ready, __ATOMIC_ACQUIRE); }
+ IOService *transportProvider;
+ uint8_t tag;
++// Where a read's time goes, printed with every 4096th command: all under `lock`.
++uint64_t lockTicks, busTicks, copyTicks, readBlocks, repeatBlocks;
++uint8_t *seenBlocks; // one bit per block of the LUN: a repeat is data the page cache had dropped
+ 
+ uint32_t rd(uintptr_t base, unsigned offset) { return *reinterpret_cast<volatile uint32_t *>(base + offset); }
+ void wr(unsigned offset, uint32_t value) {
+@@ -137,14 +148,34 @@ bool command(const uint8_t *cdb, unsigned cdbBytes, uint32_t bytes) {
+     value("commands", commands); value("transferred-bytes", transferred);
+     if (cdb[0] == 0x28) value("read-lba", fromBe32(cdb + 2));
+   }
++  if (!(commands & 4095)) {
++    const uint64_t ms = frequency() / 1000;
++    char line[256];
++    snprintf(line, sizeof(line), "sm8250-ufs: perf blocks=%llu repeat=%llu ms lock=%llu bus=%llu copy=%llu hash=%llu"
++             " MiB free=%u active=%u inactive=%u spec=%u wired=%u file=%u anon=%u",
++             readBlocks, repeatBlocks, lockTicks / ms, busTicks / ms, copyTicks / ms,
++             __atomic_load_n(&sm8250_verify_ticks, __ATOMIC_RELAXED) / ms,
++             vm_page_free_count >> 8, vm_page_active_count >> 8, vm_page_inactive_count >> 8,
++             vm_page_speculative_count >> 8, vm_page_wire_count >> 8, vm_page_pageable_external_count >> 8,
++             vm_page_pageable_internal_count >> 8);
++    bootlog_stage(line);
++  }
+   return success;
+ }
+ bool readLocked(uint64_t lba, uint32_t count, void *destination) {
+   if (!isReady() || !destination || !readBounds(capacity, lba, count)) return false;
+   uint8_t cdb[10] = {0x28}; be32(cdb + 2, uint32_t(lba));
+   cdb[7] = count >> 8; cdb[8] = count;
++  const uint64_t start = ticks();
+   if (!command(cdb, sizeof(cdb), count * 4096)) return false;
+-  memcpy(destination, memory + kData, count * 4096); return true;
++  const uint64_t read = ticks();
++  memcpy(destination, memory + kData, count * 4096);
++  busTicks += read - start; copyTicks += ticks() - read; readBlocks += count;
++  for (uint32_t n = 0; seenBlocks && n < count; ++n) {
++    uint8_t &bits = seenBlocks[(lba + n) / 8]; const uint8_t bit = uint8_t(1U << ((lba + n) % 8));
++    if (bits & bit) ++repeatBlocks; else bits |= bit;
++  }
++  return true;
+ }
+ bool inspect(unsigned mode) {
+   // Linux v6.12 gcc-sm8250.c: UFS GDSCR/AXI/AHB branch controls.
+@@ -213,6 +244,7 @@ bool adopt() {
+   bool signature = !memcmp(gpt + 4096, "EFI PART", 8);
+   IOFree(gpt, 24576);
+   if (!signature) return fail("GPT signature");
++  seenBlocks = static_cast<uint8_t *>(IOMallocZero(capacity / 8 + 1));
+   bootlog_stage("sm8250-ufs: read-only transport ready"); return true;
+ }
+ }
+@@ -220,7 +252,9 @@ bool adopt() {
+ // LUN 0, 4096-byte blocks; all callers share slot zero and the bounce buffer.
+ extern "C" int native_sm8250_ufs_read(uint64_t lba, uint32_t count, void *destination) {
+   if (!isReady() || !lock) return -1;
+-  IOLockLock(lock); bool ok = readLocked(lba, count, destination); IOLockUnlock(lock);
++  const uint64_t start = ticks();
++  IOLockLock(lock); lockTicks += ticks() - start;
++  bool ok = readLocked(lba, count, destination); IOLockUnlock(lock);
+   return ok ? 0 : -1;
+ }
+ extern "C" uint64_t native_sm8250_ufs_blocks(void) { return isReady() ? capacity : 0; }
+diff --git a/kits/Sm8250Ufs/VerifiedOS.cpp b/kits/Sm8250Ufs/VerifiedOS.cpp
+index a7f679c..c0a4562 100644
+--- a/kits/Sm8250Ufs/VerifiedOS.cpp
++++ b/kits/Sm8250Ufs/VerifiedOS.cpp
+@@ -231,6 +231,8 @@ extern "C" void sm8250_verified_cache_insert(uint64_t lba, const void *verified4
+ extern "C" bool sm8250_verified_os_check(uint64_t block, uint32_t count, const void *bytes) {
+   if (!__atomic_load_n(&online, __ATOMIC_ACQUIRE) || __atomic_load_n(&failed, __ATOMIC_ACQUIRE)) return false;
+   const uint8_t *data = static_cast<const uint8_t *>(bytes);
++  int negative = 0;
++  if (!PE_parse_boot_argn("sm8250-verified-negative", &negative, sizeof(negative))) negative = 0;
+   for (uint32_t n = 0; n < count; ++n) {
+     uint64_t lba = block + n;
+     const vr_view *selected = &policy;
+@@ -246,8 +248,7 @@ extern "C" bool sm8250_verified_os_check(uint64_t block, uint32_t count, const v
+       continue;
+ #endif
+     }
+-    int negative = 0;
+-    if (PE_parse_boot_argn("sm8250-verified-negative", &negative, sizeof(negative)) && negative == negativeSelector) {
++    if (negative == negativeSelector) {
+       // Test only: mutate the private read bounce buffer, never the disk or caller's buffer.
+       const_cast<uint8_t *>(data)[n * 4096] ^= 1;
+     }

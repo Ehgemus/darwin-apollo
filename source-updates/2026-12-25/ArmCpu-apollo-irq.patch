@@ -1,0 +1,90 @@
+diff --git a/ArmCpu.cpp b/ArmCpu.cpp
+index 3cb261b..76eb838 100644
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -32,7 +32,7 @@ volatile uint64_t armcpu_ipi_selftest_sent = 0;
+ // 3 GICD_TYPER, 4 IGRPMODR0, 5 ICC_PMR_EL1, 6 ICC_IGRPEN1_EL1, 7 ICC_SRE_EL1.
+ volatile uint32_t armcpu_gic_boot[8];
+ volatile uint32_t armcpu_core_timer[8], armcpu_core_sgi[8];   // per logical core: architectural timer interrupts and SGI 0 taken
+-static bool gSpiIpi = false;                // boot-arg armcpu-spi-ipi=1: IPIs are software-pended SPIs 1008+core routed to that core (ICC_SGI1R_EL1 generates nothing on this board)
++static bool gSpiIpi = true;                 // apollo: on unless boot-arg armcpu-spi-ipi=0: IPIs are software-pended SPIs 1008+core routed to that core (ICC_SGI1R_EL1 generates nothing on this board)
+ static bool gSelfIpi = false;               // boot-arg armcpu-self-ipi=1: every core sends itself SGI 0 from initCPU
+ volatile uint32_t armcpu_irq_phase = 0,armcpu_irq_id = 1023;
+ // IRQ drains (ArmCpu::interrupt takes interrupts until none is pending) that took more than 128, and the most one took. A burst
+@@ -158,8 +158,9 @@ static void write32 (uintptr_t base, unsigned offset, uint32_t value)
+ static void spiIpiConfigure (uintptr_t dist, uint32_t core, uint64_t aff)
+ {
+   const uint32_t id = gIpiSpiBase + core;
+-  write32 (dist, 0x80 + (id / 32) * 4, read32 (dist, 0x80 + (id / 32) * 4) | (1U << (id % 32)));
+-  write32 (dist, 0xc00 + (id / 16) * 4, read32 (dist, 0xc00 + (id / 16) * 4) | (2U << ((id % 16) * 2)));
++  // All eight lines at once: cores start side by side, and a read-modify-write of one line each could lose another core's.
++  write32 (dist, 0x80 + (id / 32) * 4, read32 (dist, 0x80 + (id / 32) * 4) | (0xffU << (gIpiSpiBase % 32)));
++  write32 (dist, 0xc00 + (id / 16) * 4, read32 (dist, 0xc00 + (id / 16) * 4) | (0xaaaaU << ((gIpiSpiBase % 16) * 2)));
+   write32 (dist, 0x400 + (id / 4) * 4, 0x80808080);
+   *reinterpret_cast<volatile uint64_t *>(dist + 0x6000 + 8ULL * id) = aff & 0xff00ffffffULL;
+   __asm__ volatile ("dsb sy" ::: "memory");
+@@ -416,6 +417,7 @@ bool ArmCpu::initDistributor (void)
+   write32 (dist, 0, (ctl & ~3U) | 16U);
+   if (!waitClear (dist, 0, 1U << 31)) { return false; }
+   unsigned interrupts = ((read32 (dist, 4) & 31) + 1) * 32;
++  if (gIpiSpiBase + 8 > interrupts) { gIpiSpiBase = interrupts - 8; } // the last lines this distributor has
+   for (unsigned id = 32; id < interrupts && id < 1020; id += 32) {
+     write32 (dist, 0x180 + id / 8, 0xffffffff);
+   }
+@@ -729,12 +731,12 @@ bool ArmCpu::start (IOService *provider)
+   unsigned selfIpi = 0;
+   PE_parse_boot_argn ("armcpu-self-ipi", &selfIpi, sizeof (selfIpi));
+   gSelfIpi = selfIpi == 1;
+-  unsigned spiIpi = 0;
++  unsigned spiIpi = 1;
+   PE_parse_boot_argn ("armcpu-spi-ipi", &spiIpi, sizeof (spiIpi));
+   gSpiIpi = spiIpi == 1;
+   unsigned spiIpiBase = 1008;
+-  if (PE_parse_boot_argn ("armcpu-spi-ipi-base", &spiIpiBase, sizeof (spiIpiBase)) && spiIpiBase >= 32 && spiIpiBase <= 1012) {
+-    gIpiSpiBase = spiIpiBase;
++  if (PE_parse_boot_argn ("armcpu-spi-ipi-base", &spiIpiBase, sizeof (spiIpiBase)) && spiIpiBase >= 32 && spiIpiBase <= 1008) {
++    gIpiSpiBase = spiIpiBase & ~7U;
+   }
+   unsigned diagnostic = 0;
+   PE_parse_boot_argn("armcpu-diagnostics", &diagnostic, sizeof(diagnostic));
+@@ -955,7 +957,11 @@ void ArmCpu::initCPU (bool boot)
+     return;
+   }
+   enableGic ();
+-  if (gSpiIpi) { spiIpiConfigure (gDist, logicalId, affinity); }
++  if (gSpiIpi) {
++    spiIpiConfigure (gDist, logicalId, affinity);
++    // A line that the firmware keeps for itself ignores the enable: then the cores are left with SGIs.
++    gSpiIpi = (read32 (gDist, 0x100 + ((gIpiSpiBase + logicalId) / 32) * 4) >> ((gIpiSpiBase + logicalId) % 32) & 1) != 0;
++  }
+   enableCPUTimeBase (true);
+   setCPUState (kIOCPUStateRunning);
+   bootInitialized = true;
+@@ -1441,8 +1447,8 @@ extern "C" unsigned armcpu_stats_row (unsigned index, char *row, unsigned size)
+     for (unsigned c = 0; c < ARMCPU_SMP_SLOTS; c++) {
+       sent += gCore[c].sent; taken += armcpu_core_sgi[c]; deferred += gCore[c].sentDeferred; cancelled += gCore[c].cancelled;
+     }
+-    snprintf (row, size, "[cpu wake] ipi sent=%llu taken=%llu deferred=%llu cancel=%llu | sched init completed=%u | idle latency us=%u | psci ",
+-              static_cast<unsigned long long> (sent), static_cast<unsigned long long> (taken),
++    snprintf (row, size, "[cpu wake] ipi line=%u sent=%llu taken=%llu deferred=%llu cancel=%llu | sched init completed=%u | idle latency us=%u | psci ",
++              gSpiIpi ? gIpiSpiBase : 0U, static_cast<unsigned long long> (sent), static_cast<unsigned long long> (taken),
+               static_cast<unsigned long long> (deferred), static_cast<unsigned long long> (cancelled), armcpu_cpu_init_completed,
+               gIdleLatencyNs / 1000U);
+     const unsigned n = static_cast<unsigned> (strnlen (row, size));
+diff --git a/README.md b/README.md
+index 64a82ca..382327d 100644
+--- a/README.md
++++ b/README.md
+@@ -25,8 +25,10 @@ with Apollo hardware delivery checked for INTID710: one software-pended
+ interrupt reaches its handler, then masking/draining/retirement verify.
+ This does not qualify actual peripheral fault acknowledgement or recovery.
+ 
+-Cross-core signals are GIC SGI 0, or with `armcpu-spi-ipi=1` software-pended
+-SPIs 1008 to 1015 (one per logical core). A deferred signal goes out at once
++Cross-core signals are software-pended SPIs, one per logical core: 1008 to
++1015, or the distributor's last eight when it has fewer. SGI 0 never arrived
++on Apollo; `armcpu-spi-ipi=0` selects it, and it is the fallback when the
++firmware does not let the lines be enabled. A deferred signal goes out at once
+ and a cancel takes nothing back. Idle is the kernel's WFI; no PSCI
+ CPU_SUSPEND state is entered. `armcpu-edge=1` calls `ml_cpu_init_completed`
+ after the last core started, which lets the Edge scheduler build its cluster

@@ -1,0 +1,364 @@
+diff --git a/drivers/RamBlock/NativeRamBlock.cpp b/drivers/RamBlock/NativeRamBlock.cpp
+index 070c60b..5ec7a12 100644
+--- a/drivers/RamBlock/NativeRamBlock.cpp
++++ b/drivers/RamBlock/NativeRamBlock.cpp
+@@ -20,6 +20,7 @@
+ #include "SparseDisk.h"
+ #include "PersistOverlay.h"
+ #include "DirectDisk.h"
++#include "SavedData.h"
+ 
+ extern "C" {
+ extern unsigned long gPhysBase, gPhysSize;
+@@ -311,6 +312,25 @@ public:
+     IOLockUnlock(gate);
+   }
+ 
++  // An earlier session's pages (SavedData.h): the disk stands still from saveBegin to saveEnd, so what is read is one moment.
++  uint64_t saveAt = 0;
++  uint64_t saveBegin() {
++    if (!gate) return 0;
++    IOLockLock(gate);
++    if (!online || !sparse.pages) { IOLockUnlock(gate); return 0; }
++    saveAt = 0;
++    return sparse.resident / 4096;
++  }
++  bool saveNext(uint8_t *record) {
++    while (saveAt < sparse.bytes / 4096 && !sparse.pages[saveAt]) ++saveAt;
++    if (saveAt >= sparse.bytes / 4096) return false;
++    const uint32_t index = static_cast<uint32_t>(saveAt);
++    memcpy(record, &index, 4);
++    memcpy(record + 4, sparse.pages[saveAt++], 4096);
++    return true;
++  }
++  void saveEnd() { IOLockUnlock(gate); }
++
+   bool available() const { return online && (memory || sparse.pages || isBig) && capacity; }
+   bool seedInfo(uint64_t *base,uint64_t *bytes,uint8_t hash[32]) {
+     if(!gate || !base || !bytes || !hash)return false;
+@@ -350,6 +370,15 @@ public:
+ };
+ OSDefineMetaClassAndStructors(NativeRamBlock, IOBlockStorageDevice)
+ 
++static NativeRamBlock *savedFrom;
++extern "C" uint64_t native_ram_block_save_begin(void) { return savedFrom ? savedFrom->saveBegin() : 0; }
++extern "C" bool native_ram_block_save_next(uint8_t *record) { return savedFrom->saveNext(record); }
++extern "C" void native_ram_block_save_end(void) { savedFrom->saveEnd(); }
++// The saved pages' list of files to remove from the volume before anything uses it: paths on it, each ending in NUL.
++static char *savedRemovals;
++static uint32_t savedRemovalBytes;
++extern "C" const char *native_ram_block_saved_removals(uint32_t *bytes) { *bytes = savedRemovalBytes; return savedRemovals; }
++
+ bool NativeRamBlock::start(IOService *provider)
+ {
+   if (!IOBlockStorageDevice::start(provider)) return false;
+@@ -373,6 +402,22 @@ bool NativeRamBlock::start(IOService *provider)
+   if (!memory || !(gate = IOLockAlloc()) || !(poolLock = IOLockAlloc()) || !(rangeLock = IOLockAlloc()) ||
+       !(bitLock = IOLockAlloc()) || !(flushMutex = IOLockAlloc()) || !(flushRw = IORWLockAlloc())) return false;
+   uint64_t logical=bytes;
++  RamSavedData saved={};
++  uint8_t *unpacked=nullptr,*pages=nullptr;
++  if(packedInput && ramSavedLayout(memory,bytes,&saved)){
++    RamLzma *lzma=static_cast<RamLzma *>(IOMallocZero(sizeof(RamLzma)));
++    unpacked=static_cast<uint8_t *>(IOMallocZeroData(saved.seedBytes));
++    pages=saved.pagesBytes?static_cast<uint8_t *>(IOMallocZeroData(saved.pagesBytes)):nullptr;
++    if(!lzma || !unpacked || (saved.pagesBytes && !pages) || !lzma->decode(saved.seed,saved.seedPacked,unpacked,saved.seedBytes) ||
++       (pages && !lzma->decode(saved.pages,saved.pagesPacked,pages,saved.pagesBytes))){IOLog("NativeRamBlock: packed Data is damaged\n");return false;}
++    IOFree(lzma,sizeof(RamLzma));
++    SHA256_CTX whole;uint8_t digest[32];
++    SHA256_Init(&whole);SHA256_Update(&whole,unpacked,saved.seedBytes);
++    if(pages)SHA256_Update(&whole,pages,saved.pagesBytes);
++    SHA256_Final(digest,&whole);
++    if(memcmp(digest,saved.contentHash,32)){IOLog("NativeRamBlock: packed Data has another hash\n");return false;}
++    memory=unpacked;bytes=saved.seedBytes;
++  }
+   if(packedInput){
+     if(!ramPackedLayout(memory,bytes,&logical))return false;
+     struct ImportOps {uint8_t *allocate(){return static_cast<uint8_t *>(IOMallocZero(4096));}} ops;
+@@ -405,11 +450,25 @@ bool NativeRamBlock::start(IOService *provider)
+   }else SHA256_Update(&context, memory, bytes);
+   SHA256_Final(seedHash, &context);
+   }
++  if(unpacked)IOFreeData(unpacked,bytes);
++  if(pages){
++    struct SavedOps {uint8_t *allocate(){return static_cast<uint8_t *>(IOMallocZero(4096));}} ops;
++    if(!sparse.pages || memcmp(saved.seedHash,seedHash,32) || !ramApplySaved(sparse,pages,saved.pagesBytes,ops)){
++      IOLog("NativeRamBlock: the saved pages do not fit this seed\n");return false;
++    }
++    if((savedRemovalBytes=ramU32(pages+4))){
++      savedRemovals=static_cast<char *>(IOMallocZero(savedRemovalBytes));
++      if(!savedRemovals)return false;
++      memcpy(savedRemovals,pages+8,savedRemovalBytes);
++    }
++    IOLog("NativeRamBlock: %u saved pages applied\n",ramU32(pages));
++    IOFreeData(pages,saved.pagesBytes);
++  }
+   // A packed seed was copied page by page into this disk's own memory and hashed from there: nothing reads the loader's
+   // copy again. With boot-payload-release=1 its whole pages go back to the VM the way XNU returns loader memory, and the
+   // range leaves the registry's /chosen/memory-map, so a second start finds no seed instead of freed memory.
+   uint32_t release = 0;
+-  if (packedInput && !memory && PE_parse_boot_argn("boot-payload-release", &release, sizeof release) && release == 1 &&
++  if (packedInput && !unpacked && !memory && PE_parse_boot_argn("boot-payload-release", &release, sizeof release) && release == 1 &&
+       ml_static_mfree_prepare && bytes <= INT32_MAX && ml_static_mfree_prepare(ml_static_ptovirt(physical), bytes)) {
+     IODTFreeLoaderInfo("PackedRAMDisk", reinterpret_cast<void *>(physical), static_cast<int>(bytes));
+     native_ram_block_seed_released = static_cast<uint32_t>(bytes >> 12);
+@@ -430,6 +489,7 @@ bool NativeRamBlock::start(IOService *provider)
+   OSSafeReleaseNULL(characteristics);
+   online = true;
+   native_ram_block_ready = 1;
++  savedFrom = this;
+   registerService();
+   return true;
+ }
+diff --git a/drivers/RamBlock/SavedData.h b/drivers/RamBlock/SavedData.h
+new file mode 100644
+index 0000000..11f125d
+--- /dev/null
++++ b/drivers/RamBlock/SavedData.h
+@@ -0,0 +1,169 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// A packed seed with the pages of an earlier session, each a raw LZMA stream (lc 1, lp 2, pb 2), inside one DBRDISK1 extent at offset 0, so
++// a loader that checks DBRDISK1 passes it on. The extent: "APDATA01"; u64 packed and unpacked bytes of the seed, then of the pages; the
++// 32-byte logical hash of the seed the pages belong to; SHA-256 over both unpacked parts; the two streams from byte 104.
++// The unpacked seed is a DBRDISK1 file. The unpacked pages: u32 records, u32 bytes of paths, the paths (each ends in NUL, padded to 4 bytes):
++// files whose contents were left out and which must be removed before use; then the records in rising page order: u32 page and 4096
++// bytes, or u32 page | 1 << 31 and u32 of an earlier record's page with the same contents. Include SparseDisk.h first.
++#pragma once
++struct RamSavedData {
++  const uint8_t *seed, *pages, *seedHash, *contentHash;
++  uint64_t seedPacked, seedBytes, pagesPacked, pagesBytes;
++};
++static bool ramSavedLayout(const uint8_t *p, uint64_t n, RamSavedData *out) {
++  uint64_t logical;
++  if (!ramPackedLayout(p, n, &logical) || ramU64(p + 24) != 1 || ramU64(p + 32) != 0 || memcmp(p + 48, "APDATA01", 8)) return false;
++  const uint8_t *d = p + 48;
++  const uint64_t room = n - 48 - 104;
++  *out = {d + 104, nullptr, d + 40, d + 72, ramU64(d + 8), ramU64(d + 16), ramU64(d + 24), ramU64(d + 32)};
++  if (!out->seedPacked || out->seedPacked > room || out->pagesPacked > room - out->seedPacked || !out->seedBytes ||
++      out->seedBytes > 0x10000000 || out->pagesBytes > 0x40000000) return false;
++  out->pages = out->seed + out->seedPacked;
++  return true;
++}
++// LZMA as in the format's public specification; the output is its own dictionary. Every read, write and distance is checked.
++struct RamLzma {
++  static constexpr unsigned kLc = 1, kLp = 2, kPb = 2;
++  struct Length { uint16_t choice, choice2, low[1 << kPb][8], mid[1 << kPb][8], high[256]; };
++  struct Model {
++    uint16_t literal[0x300 << (kLc + kLp)], match[12][1 << kPb], rep[12], rep0[12], rep1[12], rep2[12], rep0Long[12][1 << kPb],
++        slot[4][64], special[115], align[16];
++    Length length, repLength;
++  } m;
++  const uint8_t *in, *end;
++  uint32_t range, code;
++  bool bad;
++  void normalize() {
++    if (range >> 24) return;
++    range <<= 8;
++    if (in == end) { bad = true; code <<= 8; } else code = code << 8 | *in++;
++  }
++  unsigned bit(uint16_t &p) {
++    const uint32_t bound = (range >> 11) * p;
++    unsigned value;
++    if (code < bound) { range = bound; p = static_cast<uint16_t>(p + ((2048 - p) >> 5)); value = 0; }
++    else { range -= bound; code -= bound; p = static_cast<uint16_t>(p - (p >> 5)); value = 1; }
++    normalize();
++    return value;
++  }
++  // The root is entry 1 and entry 0 is unused: a table has 1 << bits entries.
++  unsigned tree(uint16_t *p, unsigned bits) {
++    unsigned at = 1;
++    for (unsigned i = 0; i < bits; ++i) at = at << 1 | bit(p[at]);
++    return at - (1u << bits);
++  }
++  unsigned reverse(uint16_t *p, unsigned bits) {
++    unsigned at = 1, value = 0;
++    for (unsigned i = 0; i < bits; ++i) { const unsigned b = bit(p[at]); at = at << 1 | b; value |= b << i; }
++    return value;
++  }
++  unsigned lengthOf(Length &l, unsigned position) {
++    if (!bit(l.choice)) return 2 + tree(l.low[position], 3);
++    if (!bit(l.choice2)) return 10 + tree(l.mid[position], 3);
++    return 18 + tree(l.high, 8);
++  }
++  bool decode(const uint8_t *from, uint64_t n, uint8_t *out, uint64_t size) {
++    if (n < 5 || from[0]) return false;
++    for (uint64_t i = 0; i < sizeof m / 2; ++i) reinterpret_cast<uint16_t *>(&m)[i] = 1024;
++    in = from + 5; end = from + n; range = 0xffffffff; bad = false;
++    code = uint32_t(from[1]) << 24 | uint32_t(from[2]) << 16 | uint32_t(from[3]) << 8 | from[4];
++    uint32_t r0 = 0, r1 = 0, r2 = 0, r3 = 0;
++    unsigned state = 0;
++    uint64_t at = 0;
++    while (at < size && !bad) {
++      const unsigned position = at & ((1 << kPb) - 1);
++      if (!bit(m.match[state][position])) {
++        const unsigned before = at ? out[at - 1] : 0;
++        uint16_t *p = m.literal + 0x300 * (((at & ((1 << kLp) - 1)) << kLc) + (before >> (8 - kLc)));
++        unsigned symbol = 1;
++        if (state >= 7) {
++          if (r0 >= at) return false;
++          unsigned match = out[at - r0 - 1];
++          while (symbol < 0x100) {
++            const unsigned matchBit = match >> 7 & 1, b = bit(p[((1 + matchBit) << 8) + symbol]);
++            match <<= 1; symbol = symbol << 1 | b;
++            if (matchBit != b) break;
++          }
++        }
++        while (symbol < 0x100) symbol = symbol << 1 | bit(p[symbol]);
++        out[at++] = static_cast<uint8_t>(symbol);
++        state = state < 4 ? 0 : state < 10 ? state - 3 : state - 6;
++        continue;
++      }
++      unsigned length;
++      if (bit(m.rep[state])) {
++        if (!bit(m.rep0[state])) {
++          if (!bit(m.rep0Long[state][position])) {
++            if (r0 >= at) return false;
++            out[at] = out[at - r0 - 1]; ++at;
++            state = state < 7 ? 9 : 11;
++            continue;
++          }
++        } else {
++          uint32_t distance;
++          if (!bit(m.rep1[state])) distance = r1;
++          else {
++            if (!bit(m.rep2[state])) distance = r2;
++            else { distance = r3; r3 = r2; }
++            r2 = r1;
++          }
++          r1 = r0; r0 = distance;
++        }
++        length = lengthOf(m.repLength, position);
++        state = state < 7 ? 8 : 11;
++      } else {
++        r3 = r2; r2 = r1; r1 = r0;
++        length = lengthOf(m.length, position);
++        state = state < 7 ? 7 : 10;
++        const unsigned slot = tree(m.slot[length < 6 ? length - 2 : 3], 6);
++        if (slot < 4) r0 = slot;
++        else {
++          const unsigned direct = (slot >> 1) - 1;
++          r0 = (2 | (slot & 1)) << direct;
++          if (slot < 14) r0 += reverse(m.special + r0 - slot, direct);
++          else {
++            uint32_t value = 0;
++            for (unsigned i = direct - 4; i; --i) {
++              range >>= 1; value <<= 1;
++              if (code >= range) { code -= range; value |= 1; }
++              normalize();
++            }
++            r0 += (value << 4) + reverse(m.align, 4);
++          }
++        }
++      }
++      if (r0 >= at || length > size - at) return false;   // the end marker as well: the size says where it ends
++      for (const uint8_t *source = out + at - r0 - 1; length; --length) out[at++] = *source++;
++    }
++    return at == size && !bad;
++  }
++};
++// After the seed's identity was taken: the earlier session's pages over the seed's. False leaves a disk nobody may use.
++template<class Ops> static bool ramApplySaved(RamSparseDisk &d, const uint8_t *p, uint64_t n, Ops &ops) {
++  const uint64_t limit = d.bytes / 4096;
++  if (n < 8) return false;
++  const uint32_t count = ramU32(p), paths = ramU32(p + 4);
++  if ((paths & 3) || paths > n - 8 || (paths && p[8 + paths - 1])) return false;
++  uint64_t at = 8 + uint64_t(paths), next = 0;
++  for (uint32_t i = 0; i < count; ++i) {
++    if (n - at < 8) return false;
++    const uint32_t word = ramU32(p + at), index = word & 0x7fffffff;
++    const uint8_t *source = p + at + 4;
++    if (index < next || index >= limit) return false;
++    if (word >> 31) {
++      const uint32_t same = ramU32(source);
++      if (same >= index || !(source = d.pages[same])) return false;
++      at += 8;
++    } else {
++      if (n - at < 4100) return false;
++      at += 4100;
++    }
++    next = uint64_t(index) + 1;
++    if (!d.pages[index]) {
++      if (!(d.pages[index] = ops.allocate())) return false;
++      d.resident += 4096;
++    }
++    memcpy(d.pages[index], source, 4096);
++  }
++  return at == n;
++}
+diff --git a/drivers/RamBlock/Test/saved.cpp b/drivers/RamBlock/Test/saved.cpp
+new file mode 100644
+index 0000000..fa6b0cb
+--- /dev/null
++++ b/drivers/RamBlock/Test/saved.cpp
+@@ -0,0 +1,71 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// saved IMAGE SEED [DISK]: IMAGE (scripts/saved-data.py pack) unpacks to SEED, and its saved pages apply; DISK gets the whole result as
++// (u32 page, 4096 bytes) records. Damaged and cut images are refused. c++ -std=c++17 -O2 saved.cpp -lcrypto
++#include "../SparseDisk.h"
++#include "../SavedData.h"
++#include <openssl/evp.h>
++#undef NDEBUG
++#include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <time.h>
++#include <fstream>
++#include <iterator>
++#include <memory>
++#include <vector>
++using Bytes = std::vector<uint8_t>;
++struct Ops { uint8_t *allocate() { return static_cast<uint8_t *>(calloc(1, 4096)); } };
++static Bytes load(const char *p) { std::ifstream f(p, std::ios::binary); assert(f); return Bytes(std::istreambuf_iterator<char>(f), {}); }
++static bool unpack(const Bytes &image, Bytes &seed, Bytes &pages) {
++  RamSavedData s; auto lzma = std::make_unique<RamLzma>();
++  if (!ramSavedLayout(image.data(), image.size(), &s)) return false;
++  seed.assign(s.seedBytes, 0); pages.assign(s.pagesBytes, 0);
++  if (!lzma->decode(s.seed, s.seedPacked, seed.data(), seed.size())) return false;
++  if (s.pagesBytes && !lzma->decode(s.pages, s.pagesPacked, pages.data(), pages.size())) return false;
++  uint8_t digest[32]; EVP_MD_CTX *c = EVP_MD_CTX_new();
++  EVP_DigestInit(c, EVP_sha256()); EVP_DigestUpdate(c, seed.data(), seed.size()); EVP_DigestUpdate(c, pages.data(), pages.size());
++  EVP_DigestFinal(c, digest, nullptr); EVP_MD_CTX_free(c);
++  return !memcmp(digest, s.contentHash, 32);
++}
++int main(int argc, char **argv) {
++  assert(argc >= 3);
++  const Bytes image = load(argv[1]), wanted = load(argv[2]);
++  Bytes seed, pages; Ops ops; uint64_t logical;
++  const clock_t t = clock();
++  assert(unpack(image, seed, pages) && seed == wanted && ramPackedLayout(seed.data(), seed.size(), &logical));
++  printf("unpacked %zu + %zu bytes in %.2f s\n", seed.size(), pages.size(), double(clock() - t) / CLOCKS_PER_SEC);
++  RamSparseDisk d = {static_cast<uint8_t **>(calloc(logical / 4096, sizeof(uint8_t *))), logical, 0};
++  assert(ramSparseImport(d, seed.data(), seed.size(), ops));
++  if (!pages.empty()) {
++    assert(ramApplySaved(d, pages.data(), pages.size(), ops));
++    // The record rules, on a disk of its own each time: cut, a page outside, a copy of a later page, paths that do not end.
++    const uint64_t first = 8 + ramU32(&pages[4]);
++    for (unsigned which = 0; which < 4; ++which) {
++      Bytes bad(pages.begin(), pages.begin() + first + 4100); uint32_t one = 1, far = uint32_t(logical / 4096), self[2] = {1u << 31 | 5, 5};
++      memcpy(&bad[0], &one, 4);
++      if (which == 0) bad.pop_back();
++      if (which == 1) memcpy(&bad[first], &far, 4);
++      if (which == 2) { bad.resize(first + 8); memcpy(&bad[first], self, 8); }
++      if (which == 3) { if (first == 8) continue; bad[first - 1] = 'x'; }
++      RamSparseDisk x = {static_cast<uint8_t **>(calloc(logical / 4096, sizeof(uint8_t *))), logical, 0};
++      assert(!ramApplySaved(x, bad.data(), bad.size(), ops));
++    }
++  }
++  if (argc > 3) {
++    std::ofstream out(argv[3], std::ios::binary);
++    for (uint32_t i = 0; i < logical / 4096; ++i) if (d.pages[i]) {
++      out.write(reinterpret_cast<const char *>(&i), 4); out.write(reinterpret_cast<const char *>(d.pages[i]), 4096);
++    }
++    return 0;
++  }
++  RamSavedData s; assert(ramSavedLayout(image.data(), image.size(), &s));
++  for (const uint8_t *hit : {s.seed + 1, s.seed + s.seedPacked / 2, s.contentHash}) {
++    Bytes bad = image, a, b; bad[hit - image.data()] ^= 0x40; assert(!unpack(bad, a, b));
++  }
++  for (unsigned field = 1; field < 3; ++field) for (int by : {-64, 64}) {
++    if (field == 1 && by > 0 && pages.empty()) continue;   // nothing follows: the stream ends where its size says
++    Bytes bad = image, a, b; uint64_t v; memcpy(&v, &bad[48 + field * 8], 8); v += by; memcpy(&bad[48 + field * 8], &v, 8);
++    assert(!unpack(bad, a, b));
++  }
++  printf("saved Data test passed\n");
++}
