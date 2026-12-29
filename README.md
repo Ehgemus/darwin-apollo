@@ -1,9 +1,10 @@
 # Darwin on Xiaomi Mi 10T (Apollo)
 
-**iOS 27.0.1 (24A446) reaches the Home Screen with Wi-Fi, Bluetooth earphones, battery level, and the built-in apps on the Xiaomi Mi 10T.** On the 6 GiB Apollo handset, temporary RAM boots join a WPA2 Wi-Fi network and load web pages in Safari, connect AirPods Pro 3 and play ringtones, show the battery level, and run much more smoothly after fixing core-to-core signals. Several runs completed their full 15 minutes, though the port is still experimental. Live USB logging works. We are continuing the port on UniXNU.
+**iOS 27.0.1 (24A446) reaches the Home Screen with Wi-Fi, Bluetooth earphones, battery level, built-in apps, the phone's speakers, microphones, vibration, volume keys, and video in Safari on the Xiaomi Mi 10T.** On the 6 GiB Apollo handset, temporary RAM boots join a WPA2 Wi-Fi network, connect AirPods Pro 3 (including reconnect), show the battery level, play ringtones through the speakers, record with both microphones, and play YouTube and a trailer in Safari with picture and voices in sync. The SDX55 modem runs its first program (`sbl1.mbn`, one run), but **there is no cellular service yet**. iOS still sometimes crashes after some minutes (APFS missing kernel function). All runs are experimental temporary RAM boots with live USB logging. We are continuing the port on UniXNU.
 
-The port uses the iPhone13,1 (iPhone 12 mini) userspace profile on the Snapdragon 865 / SM8250 hardware. Metal through Turnip drives the A650 GPU at 1080x2400. The current work is confirming the saved-Data fix (`load2`, untested), then Bluetooth polish, speakers and microphones, and the SDX55 modem.
+The port uses the iPhone13,1 (iPhone 12 mini) userspace profile on the Snapdragon 865 / SM8250 hardware. Metal through Turnip drives the A650 GPU at 1080x2400. The current work is fixing the APFS crash, then loading the rest of the SDX55 modem's software.
 
+- [December 29 source updates and test results](source-updates/2026-12-29/README.md)
 - [December 25 source updates and test results](source-updates/2026-12-25/README.md)
 - [December 23 source updates and test results](source-updates/2026-12-23/README.md)
 - [December 15 source updates and test results](source-updates/2026-12-15/README.md)
