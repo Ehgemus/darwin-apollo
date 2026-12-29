@@ -1,0 +1,86 @@
+diff --git a/kits/Sm8250Ufs/NativeUfs.cpp b/kits/Sm8250Ufs/NativeUfs.cpp
+index 38e6041..87930cd 100644
+--- a/kits/Sm8250Ufs/NativeUfs.cpp
++++ b/kits/Sm8250Ufs/NativeUfs.cpp
+@@ -91,12 +91,12 @@ bool waitRegister(unsigned offset, uint32_t mask, uint32_t wanted) {
+ }
+ // Only called while serialized. A timeout quarantines the DMA allocation;
+ // no free, reset, retry or subsequent CPU writes while hardware may own it.
+-bool command(const uint8_t *cdb, unsigned cdbBytes, uint32_t bytes) {
+-  if (poisoned || !allowed(cdb, cdbBytes, bytes) || rd(hc, 0x58) || rd(hc, 0x78)) return false;
++bool command(const uint8_t *cdb, unsigned cdbBytes, uint32_t bytes, uint8_t lun = 0) {
++  if (poisoned || lun >= kLuns || !allowed(cdb, cdbBytes, bytes) || rd(hc, 0x58) || rd(hc, 0x78)) return false;
+   bzero(memory, 32);
+   bzero(memory + kUcd, kPrdt + 16);
+   uint8_t *ucd = memory + kUcd;
+-  ucd[0] = 1; ucd[1] = bytes ? 0x40 : 0; ucd[2] = 0; tag = 0; ucd[3] = tag;
++  ucd[0] = 1; ucd[1] = bytes ? 0x40 : 0; ucd[2] = lun; tag = 0; ucd[3] = tag;
+   be32(ucd + 12, bytes); memcpy(ucd + 16, cdb, cdbBytes);
+   uint32_t *utrd = reinterpret_cast<uint32_t *>(memory);
+   utrd[0] = 0x10000000U | (bytes ? 2U << 25 : 0); utrd[2] = 15;
+@@ -136,7 +136,7 @@ bool command(const uint8_t *cdb, unsigned cdbBytes, uint32_t bytes) {
+   invalidateRange(memory + kUcd + kRsp, 512);
+   if (bytes) invalidateRange(memory + kData, bytes);
+   const uint8_t *rsp = ucd + kRsp;
+-  bool success = !(utrd[2] & 255) && response(rsp, tag, bytes);
++  bool success = !(utrd[2] & 255) && response(rsp, tag, bytes, lun);
+   // xnu-12377.121.6: retain all errors and bounded progress without overwriting
+   // the mount/authentication checkpoints during whole-cache preflight reads.
+   static uint64_t commands, transferred;
+@@ -257,6 +257,26 @@ extern "C" int native_sm8250_ufs_read(uint64_t lba, uint32_t count, void *destin
+   bool ok = readLocked(lba, count, destination); IOLockUnlock(lock);
+   return ok ? 0 : -1;
+ }
++// Another LUN, for the phone's own firmware: the same read-only commands. A unit's first command may only bring its
++// UNIT ATTENTION, so a refused one is asked again; its capacity bounds the read as LUN 0's does.
++extern "C" int native_sm8250_ufs_read_lun(uint8_t lun, uint64_t lba, uint32_t count, void *destination) {
++  static uint64_t blocks[kLuns];
++  if (!isReady() || !lock || !lun || lun >= kLuns || !destination) return -1;
++  IOLockLock(lock);
++  for (unsigned attempt = 0; attempt < 3 && !blocks[lun] && !poisoned; ++attempt) {
++    const uint8_t cap[10] = {0x25};
++    if (command(cap, sizeof(cap), 8, lun) && fromBe32(memory + kData) != UINT32_MAX && fromBe32(memory + kData + 4) == 4096)
++      blocks[lun] = uint64_t(fromBe32(memory + kData)) + 1;
++  }
++  bool ok = readBounds(blocks[lun], lba, count);
++  if (ok) {
++    uint8_t cdb[10] = {0x28}; be32(cdb + 2, uint32_t(lba)); cdb[7] = count >> 8; cdb[8] = count;
++    ok = command(cdb, sizeof(cdb), count * 4096, lun);
++    if (ok) memcpy(destination, memory + kData, count * 4096);
++  }
++  IOLockUnlock(lock);
++  return ok ? 0 : -1;
++}
+ extern "C" uint64_t native_sm8250_ufs_blocks(void) { return isReady() ? capacity : 0; }
+ extern "C" IOService *native_sm8250_ufs_provider(void) { return isReady() ? __atomic_load_n(&transportProvider, __ATOMIC_ACQUIRE) : nullptr; }
+ 
+diff --git a/kits/Sm8250Ufs/ReadOnlyProtocol.h b/kits/Sm8250Ufs/ReadOnlyProtocol.h
+index 7a048dc..09a4609 100644
+--- a/kits/Sm8250Ufs/ReadOnlyProtocol.h
++++ b/kits/Sm8250Ufs/ReadOnlyProtocol.h
+@@ -28,8 +28,9 @@ inline bool allowed(const uint8_t *cdb, unsigned bytes, uint32_t length) {
+ inline bool readBounds(uint64_t blocks, uint64_t lba, uint32_t count) {
+   return count && count <= kMaxTransferBlocks && lba <= UINT32_MAX && lba < blocks && count <= blocks - lba;
+ }
+-inline bool response(const uint8_t *p, uint8_t tag, uint32_t length) {
+-  return p[0] == 0x21 && p[2] == 0 && p[3] == tag && p[6] == 0 && p[7] == 0 &&
++constexpr uint8_t kLuns = 8; // JESD220 bUnitDescr: the general-purpose units; well-known ones start at 0x80
++inline bool response(const uint8_t *p, uint8_t tag, uint32_t length, uint8_t lun = 0) {
++  return p[0] == 0x21 && p[2] == lun && p[3] == tag && p[6] == 0 && p[7] == 0 &&
+     p[8] == 0 && !(p[1] & 0x60) && fromBe32(p + 12) == 0 &&
+     ((unsigned(p[10]) << 8) | p[11]) <= 480 && length <= kMaxTransferBytes;
+ }
+diff --git a/kits/Sm8250Ufs/test_protocol.cpp b/kits/Sm8250Ufs/test_protocol.cpp
+index 494beea..711c2a2 100644
+--- a/kits/Sm8250Ufs/test_protocol.cpp
++++ b/kits/Sm8250Ufs/test_protocol.cpp
+@@ -34,6 +34,9 @@ int main() {
+   assert(response(responseBytes, 7, 4096));
+   assert(response(responseBytes, 7, kMaxTransferBytes));
+   assert(!response(responseBytes, 7, kMaxTransferBytes + 4096));
++  assert(!response(responseBytes, 7, 4096, 4));
++  responseBytes[2] = 4; assert(response(responseBytes, 7, 4096, 4)); assert(!response(responseBytes, 7, 4096));
++  responseBytes[2] = 0;
+   responseBytes[3] = 8; assert(!response(responseBytes, 7, 4096));
+   responseBytes[3] = 7; responseBytes[7] = 2; assert(!response(responseBytes, 7, 4096));
+   responseBytes[7] = 0; responseBytes[1] = 0x20; assert(!response(responseBytes, 7, 4096));
